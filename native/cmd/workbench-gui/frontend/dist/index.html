@@ -785,10 +785,18 @@ async function bootstrap() {
     renderTools();
     renderSessions(boot.sessions || []);
     $('hideWindow').checked = !!(boot.config || {}).hide_miniapp_window;
+    const bootProblems = [];
     if (boot.bundle_error) {
-      $('bundleErrorText').textContent = boot.bundle_error;
-      $('bundleErrorCard').style.display = '';
+      bootProblems.push('内置组件释放失败：' + boot.bundle_error);
       logAppend('内置组件释放失败：' + boot.bundle_error);
+    }
+    if (boot.data_warning) {
+      bootProblems.push(boot.data_warning);
+      logAppend(boot.data_warning);
+    }
+    if (bootProblems.length) {
+      $('bundleErrorText').textContent = bootProblems.join('\n');
+      $('bundleErrorCard').style.display = '';
     }
   } catch (error) {
     status('初始化失败：' + error);

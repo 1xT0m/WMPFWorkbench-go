@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -25,11 +26,15 @@ func (a Applet) Source() string { return a.Label + "/" + a.UID[:12] }
 type Paths struct {
 	Root, Out, Data, Profile, Runtime string
 	Roots                             []Profile
+	DataFallback                      bool
+	DataWarning                       string
 }
 
 func Resolve(root string) (Paths, error) {
+	explicitRoot := root != ""
 	if root == "" {
 		root = os.Getenv("WMPF_HOME")
+		explicitRoot = root != ""
 	}
 	if root == "" {
 		exe, err := os.Executable()
@@ -42,18 +47,73 @@ func Resolve(root string) (Paths, error) {
 	if err != nil {
 		return Paths{}, err
 	}
-	env := func(key, fallback string) string {
+	return resolvePaths(root, explicitRoot)
+}
+
+func resolvePaths(root string, explicitRoot bool) (Paths, error) {
+	desiredData := filepath.Join(root, "data")
+	data, fallback, warning, err := resolveDataRoot(desiredData, explicitRoot)
+	if err != nil {
+		return Paths{}, err
+	}
+	out := filepath.Join(root, "out")
+	if fallback || ensureWritableDir(out) != nil {
+		out = filepath.Join(data, "out")
+	}
+	env := func(key, fallbackValue string) string {
 		if v := os.Getenv(key); v != "" {
 			return v
 		}
-		return fallback
+		return fallbackValue
 	}
-	p := Paths{Root: root, Out: filepath.Join(root, "out"), Data: filepath.Join(root, "data"), Profile: env("WMPF_DATA_ROOT", filepath.Join(root, "data", "runtime-profile")), Runtime: env("WMPF_RUNTIME_DIR", filepath.Join(root, "runtime", "5.10.7300.414"))}
+	p := Paths{
+		Root: root, Out: out, Data: data,
+		Profile:      env("WMPF_DATA_ROOT", filepath.Join(data, "runtime-profile")),
+		Runtime:      env("WMPF_RUNTIME_DIR", filepath.Join(root, "runtime", "5.10.7300.414")),
+		DataFallback: fallback, DataWarning: warning,
+	}
 	p.Roots = []Profile{{"workbench", p.Profile}}
 	if roaming := os.Getenv("APPDATA"); roaming != "" {
 		p.Roots = append(p.Roots, Profile{"wechat4x", filepath.Join(roaming, "Tencent", "xwechat", "radium")})
 	}
 	return p, nil
+}
+
+func resolveDataRoot(desired string, explicit bool) (string, bool, string, error) {
+	if err := ensureWritableDir(desired); err == nil {
+		return desired, false, "", nil
+	} else if explicit {
+		return "", false, "", fmt.Errorf("数据目录不可写：%s：%w", desired, err)
+	}
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		if cache, err := os.UserCacheDir(); err == nil {
+			base = cache
+		}
+	}
+	if base == "" {
+		return "", false, "", errors.New("安装目录不可写，且无法定位 LOCALAPPDATA 或用户缓存目录")
+	}
+	fallbackDir := filepath.Join(base, "WMPFWorkbench")
+	if err := ensureWritableDir(fallbackDir); err != nil {
+		return "", false, "", fmt.Errorf("安装目录和数据回退目录均不可写：%s：%w", fallbackDir, err)
+	}
+	return fallbackDir, true, fmt.Sprintf("安装目录不可写，数据目录已回退到 %s", fallbackDir), nil
+}
+
+func ensureWritableDir(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(path, ".write-test-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if closeErr := f.Close(); closeErr != nil {
+		return closeErr
+	}
+	return os.Remove(name)
 }
 func (p Paths) Applets() ([]Applet, error) {
 	out := []Applet{}

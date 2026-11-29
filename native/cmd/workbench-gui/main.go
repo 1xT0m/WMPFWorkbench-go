@@ -72,6 +72,9 @@ type Backend struct {
 
 func (b *Backend) Startup(ctx context.Context) {
 	b.ctx = ctx
+	if b.svc.Paths.DataFallback {
+		b.logf("%s", b.svc.Paths.DataWarning)
+	}
 	if b.bundleError != "" {
 		b.logf("释放内置组件失败：%s", b.bundleError)
 	}
@@ -263,13 +266,16 @@ func toolGroup(name string) string {
 
 func (b *Backend) Bootstrap() map[string]any {
 	return map[string]any{
-		"root":         b.svc.Paths.Root,
-		"version":      appVersion,
-		"sessions":     b.svc.Sessions(),
-		"tools":        b.Tools(),
-		"config":       b.Config(),
-		"logs":         b.Logs(),
-		"bundle_error": b.bundleError,
+		"root":          b.svc.Paths.Root,
+		"version":       appVersion,
+		"sessions":      b.svc.Sessions(),
+		"tools":         b.Tools(),
+		"config":        b.Config(),
+		"logs":          b.Logs(),
+		"bundle_error":  b.bundleError,
+		"data_dir":      b.svc.Paths.Data,
+		"data_fallback": b.svc.Paths.DataFallback,
+		"data_warning":  b.svc.Paths.DataWarning,
 	}
 }
 
