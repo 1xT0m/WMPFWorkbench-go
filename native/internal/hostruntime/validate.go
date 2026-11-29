@@ -11,16 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
-
-// Fixed RVAs in the embedded agents apply only to these measured binaries.
-var runtimeHashes = map[string]string{
-	"runtime/flue.dll":              "a66d9388ff0b6fbd79045551e9d5b22dadc460ebd1b5659733361921617e22f6",
-	"host/wmpf_host_export_x64.dll": "d4ee4ebd7066bf1fca47e1b7003f21d6e240afd5b5209432938bcf86f38f6025",
-	"runtime/libamssdk.dll":         "80e80064578b6cc155ffdcfd67520f5013c71d37611876fe1768dfa59f4b4807",
-	"runtime/pcyyb_sdk_dll.dll":     "426bee2cd0ffb26d44e1e2d852b5545d6ac8a9c5a682db779975ad13d2f11e2d",
-	"runtime/WeChatAppEx.exe":       "2a927250e538ed6194e0136fc36e92cb727d5008ac1953d7a7a41364e20c15d3",
-}
 
 const runtimeHelp = "当前缺少微信 WMPF 运行时文件，无法启动小程序。" +
 	"请安装应用宝 PC 版，把其安装目录下的 WmpfRuntime\\5.10.7300.414\\ 整个目录拷贝为工作台根目录的 runtime\\5.10.7300.414\\（约 386MB，含 host\\ 与 runtime\\ 子目录）。" +
@@ -53,22 +46,69 @@ type RuntimeInspection struct {
 
 // RuntimeRequirements returns the fingerprint files in stable path order.
 func RuntimeRequirements() []RuntimeFileRequirement {
-	paths := make([]string, 0, len(runtimeHashes))
-	for path := range runtimeHashes {
+	paths := make([]string, 0, len(runtimeManifest))
+	for path := range runtimeManifest {
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
 	out := make([]RuntimeFileRequirement, 0, len(paths))
 	for _, path := range paths {
-		out = append(out, RuntimeFileRequirement{Path: path, SHA256: runtimeHashes[path]})
+		out = append(out, RuntimeFileRequirement{Path: path, SHA256: runtimeManifest[path]})
 	}
 	return out
 }
 
+const runtimeInspectionCacheTTL = 10 * time.Minute
+
+var runtimeInspectionCache struct {
+	sync.Mutex
+	key        string
+	at         time.Time
+	inspection RuntimeInspection
+}
+
 // InspectRuntime checks every required runtime file and reports ALL missing
-// or mismatched files at once. It never stops at the first bad file.
+// or mismatched files at once. It never stops at the first bad file. A
+// successful result is cached for 10 minutes keyed by path/size/mtime so each
+// launch does not re-hash the full 386MB runtime.
 func InspectRuntime(ctx context.Context, root string) RuntimeInspection {
-	result := RuntimeInspection{Root: root, Checks: make([]RuntimeFileCheck, 0, len(runtimeHashes))}
+	key, stampErr := runtimeInspectionKey(root)
+	if stampErr == nil {
+		runtimeInspectionCache.Lock()
+		if runtimeInspectionCache.key == key && time.Since(runtimeInspectionCache.at) < runtimeInspectionCacheTTL {
+			result := runtimeInspectionCache.inspection
+			runtimeInspectionCache.Unlock()
+			return result
+		}
+		runtimeInspectionCache.Unlock()
+	}
+	result := inspectRuntimeUncached(ctx, root)
+	if result.OK && stampErr == nil {
+		runtimeInspectionCache.Lock()
+		runtimeInspectionCache.key = key
+		runtimeInspectionCache.at = time.Now()
+		runtimeInspectionCache.inspection = result
+		runtimeInspectionCache.Unlock()
+	}
+	return result
+}
+
+func runtimeInspectionKey(root string) (string, error) {
+	var key strings.Builder
+	key.WriteString(root)
+	key.WriteByte('\n')
+	for _, requirement := range RuntimeRequirements() {
+		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(requirement.Path)))
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&key, "%s|%d|%d\n", requirement.Path, info.Size(), info.ModTime().UnixNano())
+	}
+	return key.String(), nil
+}
+
+func inspectRuntimeUncached(ctx context.Context, root string) RuntimeInspection {
+	result := RuntimeInspection{Root: root, Checks: make([]RuntimeFileCheck, 0, len(runtimeManifest))}
 	for _, requirement := range RuntimeRequirements() {
 		if err := ctx.Err(); err != nil {
 			result.Checks = append(result.Checks, RuntimeFileCheck{

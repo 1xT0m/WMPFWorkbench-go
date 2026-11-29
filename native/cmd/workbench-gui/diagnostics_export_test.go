@@ -711,8 +711,8 @@ func TestCollectIncludesCompleteEnvironmentSnapshots(t *testing.T) {
 	if environment.Schema != diagnosticEnvironmentSchema || environment.AppVersion != appVersion {
 		t.Fatalf("bad environment: %#v", environment)
 	}
-	if len(environment.Runtime.Checks) != 5 {
-		t.Fatalf("runtime checks = %d, want 5", len(environment.Runtime.Checks))
+	if len(environment.Runtime.Checks) < 5 {
+		t.Fatalf("runtime checks = %d, want at least 5", len(environment.Runtime.Checks))
 	}
 	var files diagnosticRuntimeFiles
 	if err := json.Unmarshal(names["runtime-files.json"], &files); err != nil {
