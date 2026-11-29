@@ -403,6 +403,8 @@ type Service struct {
 	lastAccountCheck time.Time
 	connection       sync.Mutex
 	session          *cdp.Session
+	cdpPool          map[string]*cdp.Session
+	activeWS         string
 }
 
 func New(p app.Paths) *Service {
@@ -475,18 +477,33 @@ func New(p app.Paths) *Service {
 }
 func (s *Service) Close() {
 	s.mu.Lock()
-	if s.session != nil {
-		s.session.Close()
-		s.session = nil
+	toClose := []*cdp.Session{}
+	seen := map[*cdp.Session]bool{}
+	for _, conn := range s.cdpPool {
+		if conn != nil && !seen[conn] {
+			seen[conn] = true
+			toClose = append(toClose, conn)
+		}
 	}
+	if s.session != nil && !seen[s.session] {
+		toClose = append(toClose, s.session)
+	}
+	s.cdpPool = nil
+	s.session = nil
+	s.activeWS = ""
 	s.mu.Unlock()
+	for _, conn := range toClose {
+		conn.Close()
+	}
 	if s.Runtime != nil {
 		s.Runtime.Close()
 	}
 	if s.Dump != nil {
 		s.Dump.Stop()
 	}
-	s.Jobs.Close()
+	if s.Jobs != nil {
+		s.Jobs.Close()
+	}
 }
 func (s *Service) Sessions() []map[string]any {
 	rows := []map[string]any{}
@@ -534,8 +551,60 @@ func integer(args map[string]any, key string) int {
 	return 0
 }
 func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); return b }
-func (s *Service) current() *cdp.Session           { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
-func notConnected() map[string]any                 { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
+func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
+
+// SelectSession switches the active CDP connection to the specified running
+// session without closing connections owned by other concurrent bridges.
+func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any, error) {
+	ws := s.sessionWebsocket(sid)
+	if ws == "" {
+		return map[string]any{"ok": false, "session_id": sid, "error": "会话未就绪或不存在"}, nil
+	}
+	s.mu.Lock()
+	existing := s.cdpPool[ws]
+	if existing != nil {
+		s.activeWS = ws
+		s.session = existing
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
+	}
+	s.mu.Unlock()
+	res, err := s.connect(ctx, ws, "")
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := res.(map[string]any); ok {
+		m["session_id"] = sid
+		m["cdp_websocket"] = ws
+		return m, nil
+	}
+	return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws}, nil
+}
+
+func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
+	sid := strings.TrimSpace(str(args, "session_id"))
+	if sid == "" {
+		return s.current()
+	}
+	ws := s.sessionWebsocket(sid)
+	if ws == "" {
+		return nil
+	}
+	s.mu.Lock()
+	conn := s.cdpPool[ws]
+	s.mu.Unlock()
+	if conn != nil {
+		return conn
+	}
+	if _, err := s.connect(ctx, ws, ""); err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cdpPool[ws]
+}
+
+func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
 func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
 	switch name {
 	case "search_mini_programs":
@@ -742,6 +811,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		result, err := launchOnce()
 		if twoHop {
 			s.rememberTwoHop(sessionID(result), hop)
+			_ = armNativeJumpHookForSession(sessionID(result), target)
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
@@ -809,6 +879,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		if twoHop {
 			s.rememberTwoHop(sessionID(result), hop)
+			_ = armNativeJumpHookForSession(sessionID(result), target)
 		}
 		if twoHop {
 			ready, err = s.waitBridgeReady(ctx, sessionID(result))
@@ -843,19 +914,44 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Runtime == nil {
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
+		closingWS := s.sessionWebsocket(sid)
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
+		clearNativeJumpHookForSession(sid)
+		var closingConn *cdp.Session
 		s.mu.Lock()
 		delete(s.twoHop, sid)
+		if closingWS != "" && s.cdpPool != nil {
+			closingConn = s.cdpPool[closingWS]
+			delete(s.cdpPool, closingWS)
+			if s.activeWS == closingWS {
+				s.activeWS = ""
+				s.session = nil
+				for ws, conn := range s.cdpPool {
+					s.activeWS = ws
+					s.session = conn
+					break
+				}
+			}
+		}
 		s.mu.Unlock()
+		if closingConn != nil {
+			closingConn.Close()
+		}
 		return s.Runtime.CloseSession(ctx, sid)
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
-		return s.connect(ctx, str(args, "base"), str(args, "target_substr"))
+		base := str(args, "base")
+		if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
+			if ws := s.sessionWebsocket(sid); ws != "" {
+				base = ws
+			}
+		}
+		return s.connect(ctx, base, str(args, "target_substr"))
 	case "cdp_evaluate":
-		conn := s.current()
+		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return notConnected(), nil
 		}
@@ -864,7 +960,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if str(args, "method") == "Page.getFrameTree" {
 			return map[string]any{"ok": false, "error": "当前引擎禁用 Page.getFrameTree：已确认帧过滤器缺陷"}, nil
 		}
-		conn := s.current()
+		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return notConnected(), nil
 		}
@@ -1155,13 +1251,27 @@ func (s *Service) targets(ctx context.Context, base string) (any, error) {
 	return map[string]any{"base": base, "version": version, "targets": targets}, nil
 }
 func (s *Service) preferredCDPBase(base string) string {
-	if base != "ws://127.0.0.1:62000" {
+	if base != "" && base != "ws://127.0.0.1:62000" {
 		return base
 	}
-	for _, row := range s.Sessions() {
+	sessions := s.Sessions()
+	s.mu.Lock()
+	active := s.activeWS
+	s.mu.Unlock()
+	if active != "" {
+		for _, row := range sessions {
+			if ws, _ := row["cdp_websocket"].(string); ws == active {
+				return ws
+			}
+		}
+	}
+	for _, row := range sessions {
 		if ws, _ := row["cdp_websocket"].(string); ws != "" {
 			return ws
 		}
+	}
+	if base == "" {
+		return "ws://127.0.0.1:62000"
 	}
 	return base
 }
@@ -1217,10 +1327,15 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 		return nil, err
 	}
 	s.mu.Lock()
-	previous := s.session
+	if s.cdpPool == nil {
+		s.cdpPool = map[string]*cdp.Session{}
+	}
+	previous := s.cdpPool[ws]
+	s.cdpPool[ws] = conn
+	s.activeWS = ws
 	s.session = conn
 	s.mu.Unlock()
-	if previous != nil {
+	if previous != nil && previous != conn {
 		previous.Close()
 	}
 	var response map[string]any

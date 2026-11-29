@@ -140,3 +140,46 @@ test('starts devtools once for a real post-navigation runtime', () => {
     assert.equal(result.events[0].name, 'debug.activate_reused');
     assert.equal(result.events[0].payload.appid, 'wxacdc0917b2fdfe6e');
 });
+
+test('overrides runtime+0x258 inline SSO URL when non-default targetPort is configured', () => {
+    const memory = new Map();
+    const callbacks = new Map();
+    const events = [];
+    function pointer(id, offset = 0) {
+        return {
+            id,
+            offset,
+            add(n) { return pointer(id, offset + n); },
+            readPointer() { return memory.get(`${id}+${offset}`) || null; },
+            readU8() { return memory.get(`${id}+${offset}`) || 0; },
+            readS8() { return memory.get(`${id}+${offset}`) || 0; },
+            writeU8(value) { memory.set(`${id}+${offset}`, value); },
+            writeS8(value) { memory.set(`${id}+${offset}`, value); },
+            writeUtf8String(value) { memory.set(`${id}+${offset}:utf8`, value); },
+            isNull() { return false; },
+            equals(other) { return other?.id === id && other?.offset === offset; },
+            toString() { return `${id}+${offset}`; },
+        };
+    }
+    const runtime = pointer('runtime');
+    const server = pointer('server');
+    memory.set('server+8', runtime);
+    memory.set('server+41', 0);
+    memory.set(`runtime+${0x258 + 23}`, 0);
+
+    const module = { name: 'flue.dll', base: pointer('base') };
+    const context = {
+        launchConfig: { appid: 'wx1644df8e4fe6f725', targetPort: 9422 },
+        runtimeInfo: () => ({ appid: 'wx1644df8e4fe6f725', version: 413, preload: 0 }),
+        Process: { attachModuleObserver: observer => observer.onAdded(module) },
+        NativeFunction: function() { return () => {}; },
+        Interceptor: { attach(address, value) { callbacks.set(address.offset, value); } },
+        emit(name, payload) { events.push({ name, payload }); },
+        Set, Object, Error, Number,
+    };
+    vm.runInNewContext(script, context, { filename: scriptPath });
+    callbacks.get(0x2bac420).onEnter([server]);
+    assert.equal(memory.get(`runtime+${0x258}:utf8`), 'ws://localhost:9422');
+    assert.equal(memory.get(`runtime+${0x258 + 23}`), 19);
+    assert.equal(events.some(e => e.name === 'debug.set_target_url' && e.payload.port === 9422), true);
+});

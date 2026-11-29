@@ -105,9 +105,16 @@ func TestFixtureSingleSessionAndBoundedClose(t *testing.T) {
 	if row["hide_window"] != true {
 		t.Fatal("default hidden not applied")
 	}
-	if _, err = m.Launch(context.Background(), "wx0123456789abcdef", "", 60, nil); err == nil {
-		t.Fatal("concurrent session accepted")
+	secondVal, err := m.Launch(context.Background(), "wx0123456789abcdef", "", 60, nil)
+	if err != nil {
+		t.Fatalf("concurrent session rejected: %v", err)
 	}
+	secondID := secondVal.(map[string]any)["session_id"].(string)
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer ccancel()
+		_, _ = m.CloseSession(cctx, secondID)
+	}()
 	until := time.Now().Add(15 * time.Second)
 	for {
 		rows := m.Sessions()

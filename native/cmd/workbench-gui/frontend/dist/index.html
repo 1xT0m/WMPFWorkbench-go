@@ -512,18 +512,28 @@ function renderSessions(rows) {
     const debugUrl = debugListUrl(row.cdp_websocket);
     const debugReady = row.state === 'debug_ready' || row.debug_connected === true;
     const isAlive = row.state !== 'closed' && row.state !== 'error';
+    const portSuffix = row.cdp_port ? ` (:${esc(String(row.cdp_port))})` : '';
     const winToggleBtn = isAlive
       ? `<button class="win-toggle" data-sid="${esc(row.session_id)}" data-hide="${row.hide_window ? 'false' : 'true'}" style="margin-left:6px">${row.hide_window ? '显示窗口' : '隐藏窗口'}</button>`
       : '';
+    const closeRowBtn = isAlive
+      ? `<button class="close-row" data-sid="${esc(row.session_id)}" style="margin-left:6px">关闭</button>`
+      : '';
     const debugCell = debugReady && debugUrl
-      ? `<button class="debug-link" data-url="${esc(debugUrl)}" title="${esc(debugUrl)}">打开调试器</button>${winToggleBtn}`
-      : `<span class="muted">等待就绪</span>${winToggleBtn}`;
+      ? `<button class="debug-link" data-url="${esc(debugUrl)}" title="${esc(debugUrl)}">打开调试器${portSuffix}</button>${winToggleBtn}${closeRowBtn}`
+      : `<span class="muted">等待就绪${portSuffix}</span>${winToggleBtn}${closeRowBtn}`;
     tr.innerHTML = `<td>${esc(shownAppid)}${jumpMark}</td><td>${esc(row.state)}</td>
       <td>${row.login_confirmed ? '已确认' : '等待'}</td>
       <td>${row.debug_connected ? '调试已连接' : '等待连接'}<br>
         <span class="muted">${row.hide_window === true ? '窗口已隐藏' : row.hide_window === false ? '窗口可见' : '窗口状态未知'}</span></td>
       <td>${debugCell}</td><td>${esc(row.session_id)}</td>`;
-    tr.addEventListener('click', () => { state.selectedSession = row.session_id; renderSessions(state.sessions); });
+    tr.addEventListener('click', async () => {
+      state.selectedSession = row.session_id;
+      renderSessions(state.sessions);
+      if (debugReady && api.SelectSession) {
+        try { await api.SelectSession(row.session_id); } catch (_) {}
+      }
+    });
     tr.querySelectorAll('.win-toggle').forEach(button => button.addEventListener('click', async event => {
       event.stopPropagation();
       const targetHidden = button.dataset.hide === 'true';
@@ -534,6 +544,16 @@ function renderSessions(rows) {
           refresh();
         }
       } catch (error) { logAppend('切换窗口显示失败：' + error); status('切换窗口显示失败：' + error, 'bad'); }
+    }));
+    tr.querySelectorAll('.close-row').forEach(button => button.addEventListener('click', async event => {
+      event.stopPropagation();
+      try {
+        if (api.Close) {
+          await api.Close(button.dataset.sid);
+          status('已关闭会话 ' + button.dataset.sid, 'ok');
+          refresh();
+        }
+      } catch (error) { logAppend('关闭会话失败：' + error); status('关闭会话失败：' + error, 'bad'); }
     }));
     tr.querySelectorAll('.debug-link').forEach(button => button.addEventListener('click', async event => {
       event.stopPropagation();

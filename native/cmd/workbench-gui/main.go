@@ -719,6 +719,18 @@ func (b *Backend) SetSessionWindowHidden(session string, hidden bool) (map[strin
 	return map[string]any{"ok": true, "session_id": session, "hide_window": hidden}, nil
 }
 
+func (b *Backend) SelectSession(session string) (map[string]any, error) {
+	res, err := b.svc.SelectSession(b.ctx, session)
+	if err != nil {
+		b.logErr("切换活动调试桥", err, "session="+session)
+		return nil, err
+	}
+	if ok, _ := res["ok"].(bool); ok {
+		b.logf("已切换当前调试目标至会话 %s（%v）", session, res["cdp_websocket"])
+	}
+	return res, nil
+}
+
 func (b *Backend) Sessions() []map[string]any { return b.svc.Sessions() }
 
 func (b *Backend) Tools() []ToolView {

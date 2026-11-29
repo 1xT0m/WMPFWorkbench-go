@@ -93,6 +93,31 @@ func armNativeJumpHook(target string) error {
 	return os.WriteFile(armFlag, []byte("1"), 0600)
 }
 
+func armNativeJumpHookForSession(sid, target string) error {
+	if err := armNativeJumpHook(target); err != nil {
+		return err
+	}
+	if validSessionID(sid) {
+		dir := os.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "wmpf-jump-target-"+sid+".txt"), []byte(target), 0600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "wmpf-jump-hook-arm-"+sid+".flag"), []byte("1"), 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearNativeJumpHookForSession(sid string) {
+	if !validSessionID(sid) {
+		return
+	}
+	dir := os.TempDir()
+	_ = os.Remove(filepath.Join(dir, "wmpf-jump-target-"+sid+".txt"))
+	_ = os.Remove(filepath.Join(dir, "wmpf-jump-hook-arm-"+sid+".flag"))
+}
+
 func (s *Service) jumpMiniProgram(ctx context.Context, args jumpArgs) (any, error) {
 	if err := armNativeJumpHook(args.TargetAppID); err != nil {
 		return map[string]any{"ok": false, "stage": "arm_native_hook", "error": err.Error()}, nil

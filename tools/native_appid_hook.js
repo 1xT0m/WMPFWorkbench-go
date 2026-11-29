@@ -11,19 +11,30 @@ function jumpFlagPath(name) {
     if (dir && !/[\\/]$/.test(dir)) dir += '\\';
     return dir + name;
 }
+function readTargetFile(name) {
+    try {
+        const f = new File(jumpFlagPath(name), 'r');
+        const bytes = new Uint8Array(f.readAll());
+        f.close();
+        let v = '';
+        for (let i = 0; i < bytes.length; i++) v += String.fromCharCode(bytes[i]);
+        v = v.trim();
+        return /^wx[0-9a-f]{16}$/.test(v) ? v : '';
+    } catch (_) {
+        return '';
+    }
+}
 function readTarget() {
     let v = '';
     try { v = (Process.environment.WMPF_JUMP_TARGET_APPID || '').trim(); } catch (_) {}
-    if (!v) {
-        try {
-            const f = new File(jumpFlagPath('wmpf-jump-target-appid.txt'), 'r');
-            const bytes = new Uint8Array(f.readAll());
-            f.close();
-            for (let i = 0; i < bytes.length; i++) v += String.fromCharCode(bytes[i]);
-            v = v.trim();
-        } catch (_) {}
+    if (/^wx[0-9a-f]{16}$/.test(v)) return v;
+    const sid = (typeof launchConfig === 'object' && launchConfig && launchConfig.sessionId)
+        ? String(launchConfig.sessionId).trim() : '';
+    if (sid) {
+        v = readTargetFile('wmpf-jump-target-' + sid + '.txt');
+        if (v) return v;
     }
-    return /^wx[0-9a-f]{16}$/.test(v) ? v : '';
+    return readTargetFile('wmpf-jump-target-appid.txt');
 }
 function readSso(p) {
     return attempt(() => {
