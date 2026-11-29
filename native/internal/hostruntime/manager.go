@@ -885,8 +885,9 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 	case "script":
 		// Frida payloads arrive wrapped as {"event":"script","payload":{"event":...}};
 		// the runtime's login verdict lives in the inner event, not the top level.
-		// ilink.ThirdAppLogin (logged_in=0) is the normal pre-login state and must
-		// not set an error; only .result with a non-zero code is a failure.
+		// ilink.ThirdAppLogin with logged_in=0 is the normal pre-login state and
+		// must not set an error. A .result with any non-zero code is a failure;
+		// -10 is reported as login_required instead of being swallowed.
 		if inner, ok := payload["event"].(string); ok {
 			switch inner {
 			case "ilink.ThirdAppLogin.result":
@@ -897,10 +898,15 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 						s.login = true
 						s.message = ""
 						m.notifyReadyLocked(s)
-					} else if code != -10 {
+					} else {
 						s.attemptErrorCode = int(code)
-						s.message = fmt.Sprintf("账号登录失败（error_code=%v）", int(code))
-						m.failReady(s, "login_failed", s.message)
+						if int(code) == -10 {
+							s.message = "登录票据无效或需要重新扫码（error_code=-10）；请重新扫码或检查账号授权"
+							m.failReady(s, "login_required", s.message)
+						} else {
+							s.message = fmt.Sprintf("账号登录失败（error_code=%v）", int(code))
+							m.failReady(s, "login_failed", s.message)
+						}
 					}
 				}
 			case "host.EnsureConnected.timeout":

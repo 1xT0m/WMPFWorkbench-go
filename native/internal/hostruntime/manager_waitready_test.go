@@ -246,3 +246,16 @@ func TestWaitReadyFailsOnLoginFailure(t *testing.T) {
 		t.Fatalf("expected login_failed failure, got %v", err)
 	}
 }
+
+func TestWaitReadyReportsMinusTenAsLoginRequired(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "ilink.ThirdAppLogin.result", "error_code": float64(-10)})
+	_, err := m.WaitReady(context.Background(), s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "login_required" {
+		t.Fatalf("expected login_required failure, got %v", err)
+	}
+	if !strings.Contains(failure.Error(), "-10") {
+		t.Fatalf("failure must keep the original code: %v", failure)
+	}
+}
