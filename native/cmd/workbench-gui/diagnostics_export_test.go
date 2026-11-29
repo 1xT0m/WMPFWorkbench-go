@@ -750,6 +750,24 @@ func TestCollectIncludesCompleteEnvironmentSnapshots(t *testing.T) {
 	}
 }
 
+func TestDiagnosticAccountSummary(t *testing.T) {
+	profile := t.TempDir()
+	uid := "0123456789abcdef0123456789abcdef"
+	if err := os.MkdirAll(filepath.Join(profile, "users", uid), 0700); err != nil {
+		t.Fatal(err)
+	}
+	summary := collectAccountSummary(profile, "owSIDECAR", "owSELECTED")
+	if summary.Mismatch != "selected_account_differs_from_sidecar" {
+		t.Fatalf("mismatch=%q", summary.Mismatch)
+	}
+	if summary.SidecarOpenIDHash == "" || summary.SelectedOpenIDHash == "" {
+		t.Fatalf("hashes missing: %#v", summary)
+	}
+	if len(summary.ProfileUserIDs) != 1 || summary.ProfileUserIDs[0] != uid {
+		t.Fatalf("profile users=%#v", summary.ProfileUserIDs)
+	}
+}
+
 func TestReadDiagnosticFileTakesTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "large.log")
 	writeTestFile(t, path, "0123456789")

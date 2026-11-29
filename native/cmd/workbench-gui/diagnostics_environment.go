@@ -46,6 +46,7 @@ type diagnosticEnvironment struct {
 	Processes   diagnosticProcessReport  `json:"processes"`
 	Ports       diagnosticPortReport     `json:"ports"`
 	Sidecar     diagnosticSidecar        `json:"sidecar"`
+	Account     diagnosticAccountSummary `json:"account"`
 	Limitations []string                 `json:"limitations,omitempty"`
 }
 
@@ -146,8 +147,17 @@ type diagnosticSidecar struct {
 	Online            bool     `json:"online"`
 	AccountCount      int      `json:"account_count"`
 	CurrentOpenIDHash string   `json:"current_openid_sha256_12,omitempty"`
+	CurrentOpenID     string   `json:"-"`
 	Warnings          []string `json:"warnings,omitempty"`
 	Error             string   `json:"error,omitempty"`
+}
+
+type diagnosticAccountSummary struct {
+	SidecarOpenIDHash  string   `json:"sidecar_openid_sha256_12,omitempty"`
+	SelectedOpenIDHash string   `json:"selected_openid_sha256_12,omitempty"`
+	Mismatch           string   `json:"mismatch,omitempty"`
+	ProfileUserIDs     []string `json:"profile_user_ids"`
+	ProfileNote        string   `json:"profile_note"`
 }
 
 func collectDiagnosticEnvironment(root string, b *Backend) (diagnosticEnvironment, diagnosticRuntimeFiles, diagnosticBundle, diagnosticProcessReport, diagnosticPortReport) {
@@ -187,7 +197,51 @@ func collectDiagnosticEnvironment(root string, b *Backend) (diagnosticEnvironmen
 	ports := collectDiagnosticPorts(processes)
 	env.Ports = ports
 	env.Sidecar = collectDiagnosticSidecar(b, root)
+	selected := ""
+	profile := filepath.Join(root, "data", "runtime-profile")
+	if b != nil && b.svc != nil {
+		profile = b.svc.Paths.Profile
+		if values, err := b.svc.Config.Read(); err == nil {
+			selected, _ = values["selected_account"].(string)
+		}
+	}
+	env.Account = collectAccountSummary(profile, selected, env.Sidecar.CurrentOpenID)
 	return env, runtimeFiles, bundle, processes, ports
+}
+
+func collectAccountSummary(profile, selectedOpenID, sidecarOpenID string) diagnosticAccountSummary {
+	out := diagnosticAccountSummary{ProfileUserIDs: []string{}}
+	if sidecarOpenID != "" {
+		out.SidecarOpenIDHash = shortDiagnosticHash(sidecarOpenID)
+	}
+	if selectedOpenID != "" {
+		out.SelectedOpenIDHash = shortDiagnosticHash(selectedOpenID)
+	}
+	if out.SidecarOpenIDHash != "" && out.SelectedOpenIDHash != "" && out.SidecarOpenIDHash != out.SelectedOpenIDHash {
+		out.Mismatch = "selected_account_differs_from_sidecar"
+	}
+	entries, err := os.ReadDir(filepath.Join(profile, "users"))
+	if err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || len(name) != 32 || !isHex32(name) {
+				continue
+			}
+			out.ProfileUserIDs = append(out.ProfileUserIDs, name)
+		}
+		sort.Strings(out.ProfileUserIDs)
+	}
+	out.ProfileNote = "profile user ids are opaque runtime identifiers; they are recorded but not treated as openid"
+	return out
+}
+
+func isHex32(value string) bool {
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func diagnosticPaths(root string, b *Backend) map[string]string {
@@ -481,6 +535,7 @@ func collectDiagnosticSidecar(b *Backend, root string) diagnosticSidecar {
 	if status.Account != nil {
 		out.Online = status.Account.Online
 		out.Status = status.Account.Status
+		out.CurrentOpenID = status.Account.OpenID
 		out.CurrentOpenIDHash = shortDiagnosticHash(status.Account.OpenID)
 		if out.AccountCount == 0 {
 			out.AccountCount = 1
