@@ -153,18 +153,25 @@ func (c *Client) post(ctx context.Context, session account.Session, path string,
 	return response, nil
 }
 
+func (c *Client) refreshAndApply(ctx context.Context, session *account.Session) error {
+	access, refresh, err := c.refreshAccessToken(ctx, *session)
+	if err != nil {
+		return err
+	}
+	session.SDKToken = access
+	session.Pairs["refreshtoken"] = refresh
+	session.Cookie = replaceCookieValue(session.Cookie, "accesstoken", access)
+	return account.PersistDumpTokens(access, refresh)
+}
+
 // refreshAccessToken renews an expired UAL access_token via the signed
-// /pc_yyb/pcyyb_refresh_token endpoint. Mirrors wxapkg-dump's ual::refresh_token.
-// Returns the new access token. The caller uses it for the subsequent buffer
-// mint; the sidecar's account.json is intentionally not rewritten here.
-func (c *Client) refreshAccessToken(ctx context.Context, session account.Session) (string, error) {
+// /pc_yyb/pcyyb_refresh_token endpoint. It returns both rotated tokens; the
+// caller persists them so the next process does not have to refresh again.
+func (c *Client) refreshAccessToken(ctx context.Context, session account.Session) (string, string, error) {
 	openID := session.Pairs["openid"]
 	refresh := session.Pairs["refreshtoken"]
 	if refresh == "" {
-		refresh = session.Pairs["refreshtoken"]
-	}
-	if refresh == "" {
-		return "", errors.New("PCSDK refresh token 缺失")
+		return "", "", errors.New("PCSDK refresh token 缺失")
 	}
 	payload := map[string]any{"userInfo": map[string]any{
 		"openId": openID, "refreshToken": refresh,
@@ -174,36 +181,46 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 	enc := json.NewEncoder(&body)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(payload); err != nil {
-		return "", errors.New("刷新请求编码失败")
+		return "", "", errors.New("刷新请求编码失败")
 	}
 	raw := bytes.TrimSuffix(body.Bytes(), []byte{'\n'})
 	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	nonceBig, err := rand.Int(rand.Reader, big.NewInt(10000))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	nonce := nonceBig.String()
-	// Verified by YYB-Go-Enhanced: ordinary main-login refresh signs with an
-	// EMPTY key and sends no Cookie/Ual-Access-Openid header.
-	hash := md5.Sum([]byte(string(raw) + ts + nonce))
+	var requestID [8]byte
+	if _, err := rand.Read(requestID[:]); err != nil {
+		return "", "", err
+	}
+	// Same salt/key as other signed Ual-Access requests.
+	hash := md5.Sum([]byte(string(raw) + ts + "df683a7f1c814b4f" + "84e752c66ed95c057" + nonce))
 	req, err := http.NewRequestWithContext(ctx, "POST", c.Endpoint+"/pc_yyb/pcyyb_refresh_token", bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	for k, v := range map[string]string{
+	headers := map[string]string{
 		"Content-Type": "application/json",
 		"User-Agent":   "Mozilla/5.0", "Origin": "https://pc.yyb.qq.com", "Referer": "https://pc.yyb.qq.com/",
 		"Ual-Access-Businessid": "pc_yyb", "Ual-Access-Timestamp": ts,
 		"Ual-Access-Nonce": nonce, "Ual-Access-Signature": hex.EncodeToString(hash[:]),
-	} {
+		"Ual-Access-Requestid": hex.EncodeToString(requestID[:]),
+	}
+	if guid := session.Pairs["guid"]; guid != "" {
+		headers["Ual-Access-Guid"] = guid
+	}
+	if openID != "" {
+		headers["Ual-Access-Openid"] = openID
+	}
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("刷新请求失败: %w", err)
+		return "", "", fmt.Errorf("刷新请求失败: %w", err)
 	}
 	defer resp.Body.Close()
-	// Rust reads the rotated token from Set-Cookie first, then body.user_info.
 	newToken := ""
 	for _, ck := range resp.Cookies() {
 		if strings.EqualFold(ck.Name, "accesstoken") && ck.Value != "" {
@@ -222,10 +239,10 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		} `json:"user_info"`
 	}
 	if json.Unmarshal(data, &answer) != nil {
-		return "", fmt.Errorf("刷新响应无效: %s", string(data))
+		return "", "", fmt.Errorf("刷新响应无效: %s", string(data))
 	}
 	if answer.Ret != 0 || answer.Code != 0 {
-		return "", fmt.Errorf("access_token 刷新被拒 (ret=%d, code=%d, msg=%s)", answer.Ret, answer.Code, answer.Msg)
+		return "", "", fmt.Errorf("access_token 刷新被拒 (ret=%d, code=%d, msg=%s)", answer.Ret, answer.Code, answer.Msg)
 	}
 	if answer.UserInfo.AccessToken != "" {
 		newToken = answer.UserInfo.AccessToken
@@ -235,10 +252,14 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		for _, ck := range resp.Cookies() {
 			cookies = append(cookies, ck.Name)
 		}
-		return "", fmt.Errorf("刷新响应未返回新 access_token (ret=%d code=%d cookies=%v body=%.400s)",
+		return "", "", fmt.Errorf("刷新响应未返回新 access_token (ret=%d code=%d cookies=%v body=%.400s)",
 			answer.Ret, answer.Code, cookies, string(data))
 	}
-	return newToken, nil
+	nextRefresh := answer.UserInfo.RefreshToken
+	if nextRefresh == "" {
+		nextRefresh = refresh
+	}
+	return newToken, nextRefresh, nil
 }
 
 // mintBuffer calls the one-time buffer endpoint with the given access token.
@@ -433,15 +454,10 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 				// account; refresh once and retry, mirroring wxapkg-dump's login
 				// flow (which refreshes before minting the buffer).
 				if isTokenExpired(err) {
-					fresh, rerr := c.refreshAccessToken(ctx, session)
-					if rerr != nil {
+					if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
 						return nil, fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
 					}
-					session.SDKToken = fresh
-					// The buffer endpoint reads access_token from the Cookie header,
-					// not the body. Replace the stale cookie value too.
-					session.Cookie = replaceCookieValue(session.Cookie, "accesstoken", fresh)
-					buf, err = c.mintBuffer(ctx, session, fresh)
+					buf, err = c.mintBuffer(ctx, session, session.SDKToken)
 				}
 				if err != nil {
 					return nil, err
@@ -517,13 +533,10 @@ func (c *Client) MintLoginBuffer(ctx context.Context, dest string, fresh bool) e
 		buf, err := c.mintBuffer(ctx, session, session.SDKToken)
 		if err != nil {
 			if isTokenExpired(err) {
-				token, rerr := c.refreshAccessToken(ctx, session)
-				if rerr != nil {
+				if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
 					return fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
 				}
-				session.SDKToken = token
-				session.Cookie = replaceCookieValue(session.Cookie, "accesstoken", token)
-				buf, err = c.mintBuffer(ctx, session, token)
+				buf, err = c.mintBuffer(ctx, session, session.SDKToken)
 			}
 			if err != nil {
 				return err

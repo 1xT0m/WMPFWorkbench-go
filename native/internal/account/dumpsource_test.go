@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,5 +57,36 @@ func TestDumpModeRequestNoLegacyService(t *testing.T) {
 	}
 	if m, ok := refreshed.(map[string]any); !ok || m["status"] != "alive" {
 		t.Fatalf("refresh=%v", refreshed)
+	}
+}
+
+func TestPersistDumpTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	raw := `{"schema":2,"account":{"openid":"owTEST","session":{"ual":{"access_token":"OLD","refresh_token":"OLDREF","cookies":[["accesstoken","OLD"],["refreshtoken","OLDREF"]]}}}}`
+	path := filepath.Join(home, "account.json")
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PersistDumpTokens("NEWTOKEN", "NEWREFRESH"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	accountObj := parsed["account"].(map[string]any)
+	session := accountObj["session"].(map[string]any)
+	ual := session["ual"].(map[string]any)
+	if ual["access_token"] != "NEWTOKEN" || ual["refresh_token"] != "NEWREFRESH" {
+		t.Fatalf("tokens not persisted: %#v", ual)
+	}
+	cookies := ual["cookies"].([]any)
+	if cookies[0].([]any)[1] != "NEWTOKEN" || cookies[1].([]any)[1] != "NEWREFRESH" {
+		t.Fatalf("cookies not updated: %#v", cookies)
 	}
 }

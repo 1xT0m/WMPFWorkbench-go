@@ -234,3 +234,87 @@ func (c *Client) dumpSession(ctx context.Context) (Session, error) {
 		SDKToken: text(creds["accesstoken"]), SDKScope: text(creds["scope"]),
 		LoginBuffer: text(env["login_buffer"])}, nil
 }
+
+// PersistDumpTokens writes refreshed UAL credentials back to the active
+// sidecar account.json so the next process starts with the rotated tokens.
+func PersistDumpTokens(accessToken, refreshToken string) error {
+	path := filepath.Join(RemoteHome(), "account.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return err
+	}
+	acc, ok := root["account"].(map[string]any)
+	if !ok {
+		return errors.New("account.json 缺少 account 对象")
+	}
+	session, ok := acc["session"].(map[string]any)
+	if !ok {
+		return errors.New("account.json 缺少 session 对象")
+	}
+	ual, ok := session["ual"].(map[string]any)
+	if !ok {
+		return errors.New("account.json 缺少 ual 对象")
+	}
+	ual["access_token"] = accessToken
+	if refreshToken != "" {
+		ual["refresh_token"] = refreshToken
+	}
+	ual["expires_in"] = 7200
+	if _, ok := ual["expires_at"]; ok {
+		ual["expires_at"] = time.Now().Unix() + 7200
+	}
+	if cookies, ok := ual["cookies"].([]any); ok {
+		for _, item := range cookies {
+			pair, ok := item.([]any)
+			if !ok || len(pair) != 2 {
+				continue
+			}
+			key, _ := pair[0].(string)
+			switch strings.ToLower(key) {
+			case "accesstoken":
+				pair[1] = accessToken
+			case "refreshtoken":
+				if refreshToken != "" {
+					pair[1] = refreshToken
+				}
+			}
+		}
+	}
+	data, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(path), "account.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
