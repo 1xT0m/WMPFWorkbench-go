@@ -270,6 +270,11 @@
           "title": "表达式",
           "type": "string",
           "description": "JavaScript 表达式"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多调试桥下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -294,6 +299,11 @@
           "title": "参数 JSON",
           "type": "string",
           "description": "CDP 参数 JSON"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多调试桥下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
