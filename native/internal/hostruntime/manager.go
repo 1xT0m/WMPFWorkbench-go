@@ -79,6 +79,7 @@ type session struct {
 	readyErr                                       error
 	readyFailReason                                string
 	appStartSeen, setupSeen, loginOK, cdpOK        bool
+	observedAppid                                  string
 	hostConnected                                  bool
 	lastLoginCode                                  int
 	preloadSlot                                    string
@@ -336,6 +337,7 @@ type ReadyFailure struct {
 	Reason           string
 	Detail           string
 	PreloadSlot      string
+	ObservedAppid    string
 	Phase            string
 	ResetCount       int
 	RecentResetCount int
@@ -503,6 +505,9 @@ func (e *ReadyFailure) Error() string {
 		if e.PreloadSlot != "" {
 			parts = append(parts, "preload="+e.PreloadSlot)
 		}
+		if e.ObservedAppid != "" {
+			parts = append(parts, "observed_appid="+e.ObservedAppid)
+		}
 		parts = append(parts, "请查看会话 observation/events.jsonl；"+resetAdvice(e.Phase))
 		return strings.Join(parts, "；")
 	}
@@ -512,6 +517,9 @@ func (e *ReadyFailure) Error() string {
 	}
 	if e.PreloadSlot != "" {
 		parts = append(parts, "preload="+e.PreloadSlot)
+	}
+	if e.ObservedAppid != "" {
+		parts = append(parts, "observed_appid="+e.ObservedAppid)
 	}
 	return strings.Join(parts, ": ")
 }
@@ -585,7 +593,8 @@ func (m *Manager) failReady(s *session, reason string, detail ...string) {
 	s.readyFailReason = reason
 	s.readyErr = &ReadyFailure{
 		Reason: reason, Detail: text, PreloadSlot: s.preloadSlot,
-		Phase: failurePhase(s), ResetCount: s.resetCount,
+		ObservedAppid: s.observedAppid,
+		Phase:         failurePhase(s), ResetCount: s.resetCount,
 		RecentResetCount: s.recentResetCount,
 		LoginOK:          s.loginOK, HostConnected: s.hostConnected,
 		AppStartSeen: s.appStartSeen, SetupSeen: s.setupSeen || s.cdpOK,
@@ -611,19 +620,23 @@ func (m *Manager) noteStartEvent(s *session, appid string) {
 	if s == nil || appid == "" {
 		return
 	}
+	s.observedAppid = appid
 	if strings.HasPrefix(appid, "preload-") {
 		if s.preloadSlot != appid {
 			s.preloadSlot = appid
 			m.notifyReadyLocked(s)
 		}
-		if appid == "preload-7" && !s.appStartSeen {
-			m.failReady(s, "bad_preload", "启动落入 preload-7")
-		}
 		return
 	}
 	if appid == s.appid && !s.appStartSeen {
 		s.appStartSeen = true
+		s.observedAppid = ""
 		m.signalReady(s)
+		m.notifyReadyLocked(s)
+		return
+	}
+	if !validAppid(appid) {
+		s.observedAppid = appid
 		m.notifyReadyLocked(s)
 	}
 }
@@ -759,18 +772,29 @@ func (m *Manager) WaitReady(ctx context.Context, id string) (any, error) {
 		}
 		ready, failed, changed = s.ready, s.readyFailed, s.readyChanged
 		slot := s.preloadSlot
+		observed := s.observedAppid
+		appStarted := s.appStartSeen
 		m.mu.Unlock()
 		select {
 		case <-ready:
 		case <-failed:
 		case <-changed:
 		case <-ctx.Done():
+			reason := "watchdog"
+			detail := ctx.Err().Error()
+			if !appStarted && slot != "" {
+				reason = "preload_only"
+				detail = fmt.Sprintf("runtime 仅报告预加载槽位 %s，目标 %s 从未上报：%v", slot, s.appid, ctx.Err())
+			} else if !appStarted && observed != "" {
+				reason = "appid_other"
+				detail = fmt.Sprintf("runtime 报告了非目标 appid %s，目标 %s 从未上报：%v", observed, s.appid, ctx.Err())
+			}
 			m.mu.Lock()
-			m.failReady(s, "watchdog", ctx.Err().Error())
+			m.failReady(s, reason, detail)
 			err := s.readyErr
 			m.mu.Unlock()
 			if err == nil {
-				err = &ReadyFailure{Reason: "watchdog", Detail: ctx.Err().Error(), PreloadSlot: slot}
+				err = &ReadyFailure{Reason: reason, Detail: detail, PreloadSlot: slot, ObservedAppid: observed}
 			}
 			return nil, err
 		}
@@ -1399,6 +1423,7 @@ func (m *Manager) recordFailure(s *session, runErr error) {
 		"host_rebind_seen":   s.hostRebindSeen,
 		"login_confirmed":    s.login, "launch_confirmed": s.launched,
 		"debug_connected": s.debug, "worker_started": s.started,
+		"preload_slot": s.preloadSlot, "observed_appid": s.observedAppid,
 		"cleanup_state": s.cleanupState, "failed_at": time.Now().Format(time.RFC3339),
 	}
 	data, err := json.MarshalIndent(row, "", "  ")

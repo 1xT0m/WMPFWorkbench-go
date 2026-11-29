@@ -96,10 +96,15 @@ func TestWaitReadyUsesCDPFallback(t *testing.T) {
 func TestWaitReadyFailsOnPreload7(t *testing.T) {
 	m, s := waitReadySession("wx1644df8e4fe6f725")
 	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "preload-7"})
-	_, err := m.WaitReady(context.Background(), s.id)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
 	var failure *ReadyFailure
-	if !errors.As(err, &failure) || failure.Reason != "bad_preload" {
-		t.Fatalf("expected bad_preload failure, got %v", err)
+	if !errors.As(err, &failure) || failure.Reason != "preload_only" {
+		t.Fatalf("expected preload_only failure, got %v", err)
+	}
+	if failure.PreloadSlot != "preload-7" {
+		t.Fatalf("preload slot lost: %#v", failure)
 	}
 }
 
@@ -224,6 +229,36 @@ func TestRepeatedResetAdviceMatchesPhase(t *testing.T) {
 	_, lateErr := late.WaitReady(context.Background(), ls.id)
 	if lateErr == nil || !strings.Contains(lateErr.Error(), "更换目标") {
 		t.Fatalf("post-login reset advice should allow target change, got %v", lateErr)
+	}
+}
+
+func TestWaitReadyReportsPreloadOnly(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "preload-5"})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "preload_only" {
+		t.Fatalf("expected preload_only failure, got %v", err)
+	}
+	if failure.PreloadSlot != "preload-5" {
+		t.Fatalf("preload slot lost: %#v", failure)
+	}
+}
+
+func TestWaitReadyReportsOtherAppid(t *testing.T) {
+	m, s := waitReadySession("wx1644df8e4fe6f725")
+	m.event(s, "script", map[string]any{"event": "devtools.Start", "appid": "other"})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitReady(ctx, s.id)
+	var failure *ReadyFailure
+	if !errors.As(err, &failure) || failure.Reason != "appid_other" {
+		t.Fatalf("expected appid_other failure, got %v", err)
+	}
+	if failure.ObservedAppid != "other" {
+		t.Fatalf("observed appid lost: %#v", failure)
 	}
 }
 
