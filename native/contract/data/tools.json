@@ -220,7 +220,7 @@
   },
   {
     "name": "cdp_local_targets",
-    "description": "默认发现自产会话调试桥；传入 HTTP base 则使用标准 Chromium 发现接口。\n\n    每个目标返回 appid（当前实际渲染的小程序）、launched_appid（本次 launch 指定的）\n    与 jumped（是否发生了小程序间跳转）。当 jumped=true 时，appid 与 launched_appid 不同：\n    该小程序是通过当前小程序内的跳转打开的，可能并未在应用宝上架，但其调试通道同样可用\n    （webSocketDebuggerUrl 是同一个桥端口，CDP 会转发给当前活跃的小程序）。",
+    "description": "默认发现自产会话调试桥；传入 HTTP base 则使用标准 Chromium 发现接口。\n\n    每个目标返回 appid（当前实际渲染的小程序）、launched_appid（本次 launch 指定的）\n    与 jumped（是否发生了小程序间跳转）。当 jumped=true 时，appid 与 launched_appid 不同：\n    该小程序是通过当前小程序内的跳转打开的，可能并未在应用宝上架，但其调试通道同样可用\n    （webSocketDebuggerUrl 是同一个桥端口，CDP 会转发给当前活跃的小程序）。\n\n    切换/挂载非活动 target：cdp_send 调用 Target.attachToTarget {targetId, flatten:true} 取 sessionId，之后 cdp_send 传 cdp_session_id 即路由到该 target（浏览器侧可直接打开 /browser 端点让 DevTools 自带 target 选择器）。",
     "inputSchema": {
       "properties": {
         "base": {
@@ -263,7 +263,7 @@
   },
   {
     "name": "cdp_evaluate",
-    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 原始结果（returnByValue=true）。\n\n    expression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在\n    iframe 里，先取 document.querySelectorAll('iframe')[0].contentWindow 再访问\n    wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\n    ",
+    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 原始结果（returnByValue=true）。\n\n    expression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在\n    iframe 里，先取 document.querySelectorAll('iframe')[0].contentWindow 再访问\n    wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\n\n    by_value=false 时返回完整 CDP 结果（对象/函数可拿 objectId，用于 setBreakpointOnFunctionCall 等）。",
     "inputSchema": {
       "properties": {
         "expression": {
@@ -381,7 +381,7 @@
   },
   {
     "name": "cdp_scripts",
-    "description": "脚本清单，或按 script_id / url 分页读取源码。先用 cdp_send 发送 Debugger.enable。\n\n    本机 WMPF 不回放 Debugger.scriptParsed：清单 count 通常为 0，按 url 查不到。\n    这只影响“枚举”，不代表取不到源码——已知 scriptId 时 Debugger.getScriptSource 可用，\n    scriptId 可从 cdp_events 的 Runtime.consoleAPICalled.stackTrace.callFrames[].scriptId\n    取得（需先 cdp_send 发送 Runtime.enable + Debugger.enable）。\n    读取按 offset / max_bytes（1–40000）分页，返回 total_bytes / truncated / next_offset，\n    单个脚本可能有数百 KB 到数 MB，需按页拼接；离线还原工程目录仍用 decrypt_wxapkg。\n    ",
+    "description": "脚本清单，或按 script_id / url 分页读取源码。先 cdp_send 发送 Debugger.enable。\n\n    当前引擎已放行 Debugger.scriptParsed：清单返回全部脚本（servicewechat 业务脚本与运行时内置脚本），count>0；按 url 或 script_id 均可查。读取按 offset / max_bytes（1–40000）分页，返回 total_bytes / truncated / next_offset；单个脚本可能数百 KB 到数 MB，需按页拼接。离线还原工程目录用 decrypt_wxapkg。",
     "inputSchema": {
       "properties": {
         "script_id": {
