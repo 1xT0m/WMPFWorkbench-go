@@ -38,3 +38,27 @@
   行号 5 无可断行），需用有效行列（lineNumber 0 + 可执行列）并触发真实执行。
 - 多 webview / worker target（`Target.getTargets` 是否多条目）。
 - `HeapProfiler.takeHeapSnapshot`、Coverage 面板。
+
+## 4. 补充实测（二轮，2026-11-30）
+
+| 项 | 实测结果 |
+|---|---|
+| Elements 样式 | `CSS.getComputedStyleForNode`（nodeType=1 的 `<html>`）→ **486 个属性**（color-scheme / position / …） |
+| Coverage | `Profiler.takePreciseCoverage` → **19 个脚本**覆盖数据 |
+| Heap | `HeapProfiler.startSampling/stopSampling` → 9 个样本；`collectGarbage` ok |
+| 多 target | **3 个 page**：`GameIndex(preload-6/6)`、`AppIndex(preload-6/6)`、`GameIndex(wx141bfb9b73c970a9/517)`（最后一个 `attached=true`）；`new Worker(...)` 创建成功但**不新增 target** |
+| 断点绑定 | `setBreakpointByUrl` → `locations=[{scriptId:5,line 0,col 17}]`（绑定到实际位置，非空） |
+| 断点命中 | `Page.reload` 成功，但 15s 内无 `Debugger.paused`；命中需在业务**可执行行**设断点并走真实业务流程 |
+
+结论：面板能力（Elements / Sources / Network / Console / Performance /
+Coverage / Memory 采样）全部可用；**多 target 切换是当前与 First 的唯一结构性
+差距**。桥只 attach 活动小程序 target（`getTargets` 中 `attached=true` 的那个），
+要支持 First 式「页面目标」切换需要：
+
+1. 桥透传 `Target.attachToTarget {targetId, flatten:true}` 并保存返回的 sessionId；
+2. 上行消息带 `sessionId` 时路由到对应 target（需确认 flue devtools 通道支持
+   flat session）；
+3. GUI 增加 target 列表与切换。
+
+worker（`new Worker` 成功）不是独立 CDP target。
+
