@@ -93,7 +93,7 @@ navHookSource = NATIVE_APPID_HOOK_SOURCE;
 xrefScanSource = NATIVE_XREF_SCAN_SOURCE;
 #endif
 g_signal_connect(device,"child-added",G_CALLBACK(childAdded),this);g_signal_connect(device,"output",G_CALLBACK(onOutput),this);
- std::vector<std::string>env={"WMPF_APPID="+cfg.appid,"WMPF_ROOT="+cfg.profile,"WMPF_RUNTIME_DIR="+cfg.runtime,"WMPF_DATA_DIR="+cfg.out,"WMPF_CLOSE_APPID_FILE="+cfg.closeAppidFile,"WMPF_LOGIN_BUF="+(fs::u8path(cfg.inputs)/"login.txt").u8string(),"WMPF_LAUNCH_CFG="+(fs::u8path(cfg.inputs)/"launch.bin").u8string(),"WMPF_LOGIN_EVENT="+event,"WMPF_USE_CB=1","WMPF_TEMP_DIR="+tempDirUtf8(),"WMPF_GERR=3000","WMPF_OBS="+std::to_string(cfg.seconds),"WMPF_LOGIN_DELAY=4000","WMPF_OBS_KEEP=1"};
+ std::vector<std::string>env={"WMPF_APPID="+cfg.appid,"WMPF_ROOT="+cfg.profile,"WMPF_RUNTIME_DIR="+cfg.runtime,"WMPF_DATA_DIR="+cfg.out,"WMPF_CLOSE_APPID_FILE="+cfg.closeAppidFile,"WMPF_LOGIN_BUF="+(fs::u8path(cfg.inputs)/"login.txt").u8string(),"WMPF_LAUNCH_CFG="+(fs::u8path(cfg.inputs)/"launch.bin").u8string(),"WMPF_LOGIN_EVENT="+event,"WMPF_USE_CB=1","WMPF_FORCE_LOGIN=1","WMPF_TEMP_DIR="+tempDirUtf8(),"WMPF_GERR=3000","WMPF_OBS="+std::to_string(cfg.seconds),"WMPF_LOGIN_DELAY=4000","WMPF_OBS_KEEP=1"};
  if(const char*authFlow=getenv("WMPF_AUTH_FLOW"))env.push_back(std::string("WMPF_AUTH_FLOW=")+authFlow);
  // The host window (L"wmpf host") is only a hidden top-level HWND for runtime
  // init — it is NOT the mini-program window (that belongs to the browser

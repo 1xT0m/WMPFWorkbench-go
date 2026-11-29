@@ -1128,12 +1128,18 @@ int main() {
            live.size());
     const char* flow = getenv("WMPF_AUTH_FLOW");
     const bool officialFlow = !flow || strcmp(flow, "legacy") != 0;
+    const char* force = getenv("WMPF_FORCE_LOGIN");
+    const bool forceLogin = force && (!strcmp(force, "1") || !_stricmp(force, "true"));
     bool loginSkipped = false;
-    if (officialFlow && g_authState.status == 0) {
+    if (forceLogin) {
+        printf("[login] force login: current sidecar account buffer is authoritative\n");
+        fflush(stdout);
+    }
+    if (officialFlow && !forceLogin && g_authState.status == 0) {
         loginSkipped = true;
         printf("[login] skip login: GetUserInfo status=0\n");
         fflush(stdout);
-    } else if (officialFlow && g_authState.status == 2) {
+    } else if (officialFlow && !forceLogin && g_authState.status == 2) {
         InterlockedExchange(&g_authState.gotLogin, 0);
         printf("[login] calling AutoLogin slot=5 auth=%p cb=%p ctx=%p\n",
                auth, login_cb, auth_ctx);
@@ -1172,7 +1178,7 @@ int main() {
         }
     }
     if (!loginSkipped) {
-        if (officialFlow && (g_authState.status == 1 || g_authState.status == 2) && live.empty()) {
+        if (officialFlow && (forceLogin || g_authState.status == 1 || g_authState.status == 2) && live.empty()) {
             printf("[login] auth_state=manual_login_required requesting login buffer\n");
             fflush(stdout);
             DWORD deadline = GetTickCount() + 120000;
