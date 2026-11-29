@@ -33,8 +33,42 @@ func (r *launchRecordingRuntime) Launch(_ context.Context, _, _ string, seconds 
 	return map[string]any{"ok": true}, nil
 }
 func (*launchRecordingRuntime) CloseSession(context.Context, string) (any, error) { return nil, nil }
-func (*launchRecordingRuntime) Sessions() []map[string]any                       { return nil }
-func (*launchRecordingRuntime) Close()                                           {}
+func (*launchRecordingRuntime) Sessions() []map[string]any                        { return nil }
+func (*launchRecordingRuntime) Close()                                            {}
+
+type sessionRuntime struct {
+	rows []map[string]any
+}
+
+func (*sessionRuntime) Launch(context.Context, string, string, int, *bool) (any, error) {
+	return nil, nil
+}
+func (*sessionRuntime) CloseSession(context.Context, string) (any, error) { return nil, nil }
+func (r *sessionRuntime) Sessions() []map[string]any                      { return r.rows }
+func (*sessionRuntime) Close()                                            {}
+func (*sessionRuntime) ProcessInventory() []map[string]any                { return nil }
+
+func TestTwoHopDoesNotClaimTargetBeforeRuntimeReportsIt(t *testing.T) {
+	launcher := "wx1644df8e4fe6f725"
+	target := "wxde8ac0a21135c07d"
+	s := &Service{
+		Runtime: &sessionRuntime{rows: []map[string]any{{"session_id": "s1", "active_appid": launcher, "state": "debug_ready"}}},
+		twoHop: map[string]twoHopSession{"s1": {
+			RequestedAppID: target, LauncherAppID: launcher, ListingState: "unlisted", TargetActive: true,
+		}},
+	}
+	rows := s.Sessions()
+	if len(rows) != 1 {
+		t.Fatalf("rows=%v", rows)
+	}
+	if rows[0]["active_appid"] != launcher || rows[0]["jumped"] != false {
+		t.Fatalf("fake jump: %#v", rows[0])
+	}
+	annotated := annotateLaunch(map[string]any{"active_appid": launcher}, target, twoHopSession{RequestedAppID: target, LauncherAppID: launcher}).(map[string]any)
+	if annotated["jumped"] != false || annotated["active_appid"] != launcher {
+		t.Fatalf("annotated fake jump: %#v", annotated)
+	}
+}
 
 func TestRuntimeStatusProcessInventory(t *testing.T) {
 	p, _ := app.Resolve(t.TempDir())

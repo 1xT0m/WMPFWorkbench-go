@@ -92,6 +92,15 @@ func (s *Service) listingState(ctx context.Context, id string) (launch.Listing, 
 	return row, row.State == "unlisted"
 }
 
+func (s *Service) freshSessionRow(id string) any {
+	for _, row := range s.Sessions() {
+		if sid, _ := row["session_id"].(string); sid == id {
+			return row
+		}
+	}
+	return map[string]any{"session_id": id}
+}
+
 func (s *Service) sessionWebsocket(id string) string {
 	for _, row := range s.Sessions() {
 		if sid, _ := row["session_id"].(string); sid == id {
@@ -107,8 +116,24 @@ func (s *Service) directJump(ctx context.Context, target string) error {
 	if conn == nil || s.session == nil {
 		return errors.New("CDP 未连接，无法直接跳转")
 	}
-	expr := fmt.Sprintf(`(() => { const b=window.WeixinJSBridge; if(!b||typeof b.invoke!=='function') return {ok:false}; b.invoke('navigateToMiniProgram',{appId:%q,envVersion:'release'},function(){}); return {ok:true}; })()`, target)
-	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true}, "")
+	expr := fmt.Sprintf(`(() => new Promise(resolve => {
+  const frames = [window, ...Array.from(document.querySelectorAll('iframe')).map(f => f.contentWindow).filter(Boolean)];
+  for (const w of frames) {
+    const b = w.WeixinJSBridge || (w.wx && typeof w.wx.invoke === 'function' ? w.wx : null);
+    if (!b || typeof b.invoke !== 'function') continue;
+    let settled = false;
+    const finish = ok => { if (!settled) { settled = true; resolve({ok: !!ok}); } };
+    try {
+      b.invoke('navigateToMiniProgram', {appId:%q, envVersion:'release'},
+        res => finish(!res || !res.errMsg || res.errMsg.indexOf(':ok') !== -1),
+        () => finish(false));
+      setTimeout(() => finish(false), 8000);
+    } catch (e) { finish(false); }
+    return;
+  }
+  resolve({ok:false});
+}))()`, target)
+	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}, "")
 	if err != nil {
 		return err
 	}
@@ -271,8 +296,11 @@ func annotateLaunch(row any, target string, hop twoHopSession) any {
 	if !ok {
 		obj = map[string]any{}
 	}
+	active, _ := obj["active_appid"].(string)
 	obj["appid"] = target
 	obj["requested_appid"] = target
+	obj["active_appid"] = active
+	obj["jumped"] = active == target
 	obj["launch_mode"] = "two_hop"
 	obj["listing_state"] = hop.ListingState
 	obj["bridge_hidden"] = hop.BridgeHidden
@@ -419,18 +447,18 @@ func (s *Service) Sessions() []map[string]any {
 		if !ok {
 			continue
 		}
-		display := any(hop.RequestedAppID)
-		if hop.TargetActive {
-			if active, ok := row["active_appid"].(string); ok && active == hop.RequestedAppID {
-				display = active
-			}
+		active, _ := row["active_appid"].(string)
+		targetActive := active == hop.RequestedAppID
+		display := any(hop.LauncherAppID)
+		if targetActive {
+			display = hop.RequestedAppID
 		}
 		row["appid"] = display
 		row["requested_appid"] = hop.RequestedAppID
-		row["active_appid"] = display
+		row["active_appid"] = active
 		row["launch_mode"] = "two_hop"
 		row["listing_state"] = hop.ListingState
-		row["jumped"] = hop.TargetActive || row["active_appid"] != hop.LauncherAppID
+		row["jumped"] = targetActive
 		row["bridge_hidden"] = hop.BridgeHidden
 		row["bridge_closed"] = hop.BridgeClosed
 	}
@@ -685,7 +713,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					hop.TargetActive = true
 					hop.BridgeClosed = true
 				}
-				ready = annotateLaunch(ready, target, hop)
+				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
 			return ready, err
 		}
@@ -746,7 +774,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					hop.TargetActive = true
 					hop.BridgeClosed = true
 				}
-				ready = annotateLaunch(ready, target, hop)
+				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
 			return ready, err
 		}
