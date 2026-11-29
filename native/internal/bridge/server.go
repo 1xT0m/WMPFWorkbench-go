@@ -42,6 +42,8 @@ type Server struct {
 	targetOrder                 map[*peer]uint64
 	targetSeq                   uint64
 	routes                      map[uint64]*route
+	screencastClients           map[*peer]json.RawMessage
+	lastScreencastParams        json.RawMessage
 	counts                      map[string]int
 	id, seq                     atomic.Uint64
 	closeOnce                   sync.Once
@@ -62,7 +64,7 @@ func Start(ctx context.Context, targetAddr, cdpAddr string, log func(string, map
 	if log == nil {
 		log = func(string, map[string]any) {}
 	}
-	b := &Server{targetListener: first, cdpListener: second, targets: map[*peer]bool{}, targetOrder: map[*peer]uint64{}, clients: map[*peer]bool{}, routes: map[uint64]*route{}, counts: map[string]int{}, log: log, done: make(chan struct{})}
+	b := &Server{targetListener: first, cdpListener: second, targets: map[*peer]bool{}, targetOrder: map[*peer]uint64{}, clients: map[*peer]bool{}, routes: map[uint64]*route{}, screencastClients: map[*peer]json.RawMessage{}, counts: map[string]int{}, log: log, done: make(chan struct{})}
 	b.id.Store(1000000)
 	b.targetServer = &http.Server{Handler: http.HandlerFunc(b.acceptTarget), ReadHeaderTimeout: 5 * time.Second}
 	b.cdpServer = &http.Server{Handler: http.HandlerFunc(b.acceptClient), ReadHeaderTimeout: 5 * time.Second}
@@ -225,6 +227,18 @@ func (b *Server) acceptTarget(w http.ResponseWriter, r *http.Request) {
 				b.targetOrder[p] = b.targetSeq
 				b.activeTarget = p
 			}
+			var resumeParams json.RawMessage
+			var activeClients []*peer
+			if len(b.screencastClients) > 0 {
+				if len(b.lastScreencastParams) > 0 {
+					resumeParams = append(json.RawMessage{}, b.lastScreencastParams...)
+				} else {
+					resumeParams = json.RawMessage(`{}`)
+				}
+				for c := range b.clients {
+					activeClients = append(activeClients, c)
+				}
+			}
 			b.mu.Unlock()
 			b.log("miniapp.setup", map[string]any{"active": true})
 			// The page frame is not the AppService context; attach it explicitly
@@ -241,6 +255,14 @@ func (b *Server) acceptTarget(w http.ResponseWriter, r *http.Request) {
 				b.count("setup_command:" + method)
 				b.log("bridge.setup_command", map[string]any{"method": method, "id": id})
 				p.send(websocket.BinaryMessage, encoded)
+			}
+			if len(resumeParams) > 0 {
+				b.sendInternalCommand(p, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+				b.sendInternalCommand(p, "Page.startScreencast", resumeParams)
+				visibleMsg := []byte(`{"method":"Page.screencastVisibilityChanged","params":{"visible":true}}`)
+				for _, c := range activeClients {
+					c.send(websocket.TextMessage, visibleMsg)
+				}
 			}
 		case "chromeDevtoolsResult":
 			if len(frame.Payload) == 0 {
@@ -295,6 +317,7 @@ func (b *Server) acceptClient(w http.ResponseWriter, r *http.Request) {
 		p.ws.Close()
 		b.mu.Lock()
 		delete(b.clients, p)
+		delete(b.screencastClients, p)
 		for id, row := range b.routes {
 			if row.client == p {
 				row.timer.Stop()
@@ -311,6 +334,27 @@ func (b *Server) acceptClient(w http.ResponseWriter, r *http.Request) {
 		b.downstream(p, raw)
 	}
 }
+func (b *Server) sendInternalCommand(target *peer, method string, params any) {
+	if target == nil || target.ws == nil {
+		return
+	}
+	id := b.id.Add(1)
+	if params == nil {
+		params = map[string]any{}
+	}
+	raw, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	if err != nil {
+		return
+	}
+	encoded, err := Encode(b.seq.Add(1), "chromeDevtools", string(raw))
+	if err != nil {
+		return
+	}
+	b.count("internal_command:" + method)
+	b.log("bridge.setup_command", map[string]any{"method": method, "id": id})
+	_ = target.send(websocket.BinaryMessage, encoded)
+}
+
 func sendError(p *peer, id json.RawMessage, code int, message string) {
 	raw, _ := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": code, "message": message}})
 	p.send(websocket.TextMessage, raw)
@@ -332,6 +376,19 @@ func (b *Server) downstream(p *peer, raw []byte) {
 		return
 	}
 	b.mu.Lock()
+	if method == "Page.startScreencast" {
+		if b.screencastClients == nil {
+			b.screencastClients = map[*peer]json.RawMessage{}
+		}
+		params := json.RawMessage(`{}`)
+		if len(message["params"]) > 0 {
+			params = append(json.RawMessage{}, message["params"]...)
+		}
+		b.screencastClients[p] = params
+		b.lastScreencastParams = params
+	} else if method == "Page.stopScreencast" {
+		delete(b.screencastClients, p)
+	}
 	target := b.activeTarget
 	if target == nil || !b.targets[target] {
 		b.mu.Unlock()
@@ -358,6 +415,9 @@ func (b *Server) downstream(p *peer, raw []byte) {
 		b.routes[id] = &route{client: p, target: target, original: append(json.RawMessage{}, original...), timer: timer}
 	}
 	b.mu.Unlock()
+	if method == "Page.startScreencast" {
+		b.sendInternalCommand(target, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+	}
 	payload, _ := json.Marshal(message)
 	encoded, err := Encode(b.seq.Add(1), "chromeDevtools", string(payload))
 	if err != nil {
@@ -443,17 +503,34 @@ func (b *Server) upstream(source *peer, raw []byte, meta frameMeta) {
 	}
 	b.mu.Unlock()
 	fields := map[string]any{"method": method, "session_id": sessionID, "clients": len(clients)}
+	forward := raw
 	if method == "Page.screencastVisibilityChanged" {
 		var params struct {
 			Visible *bool `json:"visible"`
 		}
 		if json.Unmarshal(message["params"], &params) == nil && params.Visible != nil {
 			fields["visible"] = *params.Visible
+			if !*params.Visible {
+				// Keep DevTools screencast interactive when the native window loses
+				// OS focus or is cloaked; raw upstream visible=false is still logged.
+				var pm map[string]any
+				if json.Unmarshal(message["params"], &pm) == nil {
+					pm["visible"] = true
+					if encodedParams, err := json.Marshal(pm); err == nil {
+						message["params"] = encodedParams
+						if rewritten, err := json.Marshal(message); err == nil {
+							forward = rewritten
+							fields["rewritten_visible"] = true
+						}
+					}
+				}
+				b.sendInternalCommand(source, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+			}
 		}
 	}
 	b.log("bridge.event", fields)
 	b.count("broadcast")
 	for _, p := range clients {
-		p.send(websocket.TextMessage, raw)
+		p.send(websocket.TextMessage, forward)
 	}
 }

@@ -190,7 +190,32 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
         cmd += g_extraCmd;
     }
     // ★ E57：无论 g_extraCmd 是否被追加，CDP 端口都单独补（只对 WeChatAppEx）
-    if (g_cdpPort > 0 && cmd.find(L"WeChatAppEx") != std::wstring::npos &&
+    const bool isWeChatAppEx = cmd.find(L"WeChatAppEx") != std::wstring::npos ||
+                               (app && wcsstr(app, L"WeChatAppEx") != nullptr);
+    if (isWeChatAppEx) {
+        // Keep Chromium compositing and screencast active even when the window is
+        // unfocused, covered by DevTools, or cloaked with layered transparency.
+        if (cmd.find(L"--disable-backgrounding-occluded-windows") == std::wstring::npos) {
+            cmd += L" --disable-backgrounding-occluded-windows";
+        }
+        if (cmd.find(L"--disable-renderer-backgrounding") == std::wstring::npos) {
+            cmd += L" --disable-renderer-backgrounding";
+        }
+        if (cmd.find(L"--disable-background-timer-throttling") == std::wstring::npos) {
+            cmd += L" --disable-background-timer-throttling";
+        }
+        if (cmd.find(L"CalculateNativeWinOcclusion") == std::wstring::npos) {
+            const std::wstring dfFlag = L"--disable-features=";
+            size_t df = cmd.find(dfFlag);
+            if (df == std::wstring::npos) {
+                cmd += L" --disable-features=CalculateNativeWinOcclusion";
+            } else {
+                size_t insertPos = df + dfFlag.size();
+                cmd.insert(insertPos, L"CalculateNativeWinOcclusion,");
+            }
+        }
+    }
+    if (g_cdpPort > 0 && isWeChatAppEx &&
         cmd.find(L"--remote-debugging-port") == std::wstring::npos) {
         wchar_t buf[80];
         swprintf(buf, 80, L" --remote-debugging-port=%d --remote-allow-origins=*",
