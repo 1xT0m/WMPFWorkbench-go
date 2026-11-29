@@ -516,7 +516,8 @@ function renderSessions(rows) {
       : '<span class="muted">等待就绪</span>';
     tr.innerHTML = `<td>${esc(shownAppid)}${jumpMark}</td><td>${esc(row.state)}</td>
       <td>${row.login_confirmed ? '已确认' : '等待'}</td>
-      <td>${row.debug_connected ? '已连接' : '等待'}</td>
+      <td>${row.debug_connected ? '调试已连接' : '等待连接'}<br>
+        <span class="muted" title="启动偏好，不代表窗口当前是否可见或投屏是否活跃">${row.hide_window === true ? '启动时隐藏' : row.hide_window === false ? '启动时不隐藏' : '窗口偏好未知'}</span></td>
       <td>${debugCell}</td><td>${esc(row.session_id)}</td>`;
     tr.addEventListener('click', () => { state.selectedSession = row.session_id; renderSessions(state.sessions); });
     tr.querySelectorAll('.debug-link').forEach(button => button.addEventListener('click', async event => {

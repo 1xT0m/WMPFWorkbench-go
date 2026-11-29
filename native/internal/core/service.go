@@ -220,14 +220,6 @@ func (s *Service) markTwoHop(sessionID string, fn func(*twoHopSession)) {
 	s.twoHop[sessionID] = hop
 }
 
-func (s *Service) unhideSession(sessionID string) {
-	if !validSessionID(sessionID) {
-		return
-	}
-	path := filepath.Join(os.TempDir(), "wmpf-unhide-"+sessionID+".flag")
-	_ = os.WriteFile(path, []byte("1"), 0600)
-}
-
 // closeBridgeSession asks the owned host to call IAppletManagerV3::CloseApplet
 // for the launcher appid only. The host watches this file and never closes the
 // active target appid.
@@ -652,18 +644,17 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			launchAppID = s.BridgeAppID
 			hop.LauncherAppID = s.BridgeAppID
-			hop.BridgeHidden = true
 		}
 		var hide *bool
 		if b, ok := args["hide_window"].(bool); ok {
 			hide = &b
 		}
-		if twoHop {
-			hidden := true
-			hide = &hidden
-		}
 		launchOnce := func() (any, error) {
-			return s.Runtime.Launch(ctx, launchAppID, str(args, "path"), seconds, hide)
+			result, err := s.Runtime.Launch(ctx, launchAppID, str(args, "path"), seconds, hide)
+			if row, ok := result.(map[string]any); ok {
+				hop.BridgeHidden, _ = row["hide_window"].(bool)
+			}
+			return result, err
 		}
 		sessionID := func(v any) string {
 			if row, ok := v.(map[string]any); ok {
@@ -711,7 +702,6 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 						h.TargetActive = true
 						h.BridgeClosed = true
 					})
-					s.unhideSession(sessionID(result))
 					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
 					hop.TargetActive = true
 					hop.BridgeClosed = true
@@ -772,7 +762,6 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 						h.TargetActive = true
 						h.BridgeClosed = true
 					})
-					s.unhideSession(sessionID(result))
 					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
 					hop.TargetActive = true
 					hop.BridgeClosed = true

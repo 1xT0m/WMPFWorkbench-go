@@ -442,7 +442,16 @@ func (b *Server) upstream(source *peer, raw []byte, meta frameMeta) {
 		clients = append(clients, p)
 	}
 	b.mu.Unlock()
-	b.log("bridge.event", map[string]any{"method": method, "session_id": sessionID, "clients": len(clients)})
+	fields := map[string]any{"method": method, "session_id": sessionID, "clients": len(clients)}
+	if method == "Page.screencastVisibilityChanged" {
+		var params struct {
+			Visible *bool `json:"visible"`
+		}
+		if json.Unmarshal(message["params"], &params) == nil && params.Visible != nil {
+			fields["visible"] = *params.Visible
+		}
+	}
+	b.log("bridge.event", fields)
 	b.count("broadcast")
 	for _, p := range clients {
 		p.send(websocket.TextMessage, raw)

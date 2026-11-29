@@ -11,6 +11,31 @@ import (
 	"time"
 )
 
+func TestScreencastVisibilityLog(t *testing.T) {
+	active := &peer{}
+	var fields map[string]any
+	s := &Server{activeTarget: active, counts: map[string]int{}, log: func(event string, values map[string]any) {
+		if event == "bridge.event" {
+			fields = values
+		}
+	}}
+	for _, tc := range []struct {
+		params string
+		want   any
+	}{
+		{`{"visible":false,"data":"private"}`, false},
+		{`{"visible":true}`, true},
+		{`{}`, nil},
+		{`{"visible":"false"}`, nil},
+	} {
+		fields = nil
+		s.upstream(active, []byte(`{"method":"Page.screencastVisibilityChanged","params":`+tc.params+`}`), frameMeta{})
+		if fields == nil || fields["visible"] != tc.want || fields["data"] != nil || fields["params"] != nil {
+			t.Fatalf("unexpected visibility metadata: %v", fields)
+		}
+	}
+}
+
 func TestProxyRoutesSameIDsAndBroadcastsEvents(t *testing.T) {
 	b, err := Start(context.Background(), "127.0.0.1:0", "127.0.0.1:0", nil)
 	if err != nil {
