@@ -955,7 +955,11 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if conn == nil {
 			return notConnected(), nil
 		}
-		return conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": str(args, "expression"), "returnByValue": true, "awaitPromise": false}, "")
+		params := map[string]any{"expression": str(args, "expression"), "awaitPromise": false}
+		if b, ok := args["by_value"].(bool); !ok || b {
+			params["returnByValue"] = true
+		}
+		return conn.Send(ctx, "Runtime.evaluate", params, "")
 	case "cdp_send":
 		if str(args, "method") == "Page.getFrameTree" {
 			return map[string]any{"ok": false, "error": "当前引擎禁用 Page.getFrameTree：已确认帧过滤器缺陷"}, nil
@@ -968,7 +972,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if json.Unmarshal([]byte(str(args, "params_json")), &params) != nil {
 			return nil, errors.New("params_json 无效")
 		}
-		value, err := conn.Send(ctx, str(args, "method"), params, "")
+		value, err := conn.Send(ctx, str(args, "method"), params, str(args, "cdp_session_id"))
 		if err != nil {
 			return nil, err
 		}

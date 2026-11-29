@@ -62,3 +62,19 @@ Coverage / Memory 采样）全部可用；**多 target 切换是当前与 First 
 
 worker（`new Worker` 成功）不是独立 CDP target。
 
+## 5. 多 target attach 与断点命中（四轮，2026-11-30）
+
+- **多 target**：会话中最常见 1 个 page，preload 路径下出现 3 个
+  （`GameIndex(preload-6/6)`、`AppIndex(preload-6/6)`、当前小程序页）。
+  `Target.attachToTarget {targetId, flatten:true}` 返回 `sessionId`
+  （如 `B8756424460E1C4992C21388A7A6C81B`）；`cdp_send` 新增
+  `cdp_session_id` 参数，带该字段发 `Runtime.evaluate` → 返回非活动 target 的
+  `location.href = https://servicewechat.com/preload-6/6/page-frame.html`，
+  **flat-session 路由可用**（桥原本就透传 `sessionId`，只缺 MCP 入口）。
+- `Target.createTarget` → `Not supported`（运行时不支持主动创建 target）。
+- **断点命中（确定性）**：`Runtime.evaluate('(function(){return 42})')` 取
+  `objectId` → `Debugger.setBreakpointOnFunctionCall` → `Runtime.callFunctionOn`
+  调用 → `Debugger.paused {reason:"other", hitBreakpoints:["7:1"]}`，断点真实命中。
+- `cdp_evaluate` 原固定 `returnByValue:true` 会丢 `objectId`，已加 `by_value`
+  参数（默认 true 保持兼容；false 时返回完整 CDP 结果，可取对象/函数 objectId）。
+

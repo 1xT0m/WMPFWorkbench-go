@@ -275,6 +275,12 @@
           "title": "会话 ID",
           "type": "string",
           "description": "可选：指定多调试桥下的目标会话 ID；省略时使用当前活动会话"
+        },
+        "by_value": {
+          "type": "boolean",
+          "title": "按值返回",
+          "default": true,
+          "description": "默认 true 只回 value；false 时返回完整 CDP 结果（对象/函数可拿到 objectId）"
         }
       },
       "required": [
@@ -304,6 +310,11 @@
           "title": "会话 ID",
           "type": "string",
           "description": "可选：指定多调试桥下的目标会话 ID；省略时使用当前活动会话"
+        },
+        "cdp_session_id": {
+          "type": "string",
+          "title": "CDP 会话 ID",
+          "description": "可选：Target.attachToTarget 返回的 flat session id；省略时发给当前 target"
         }
       },
       "required": [
