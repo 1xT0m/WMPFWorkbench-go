@@ -677,6 +677,79 @@ func TestRedactDiagnosticTextExtended(t *testing.T) {
 	}
 }
 
+func TestCollectIncludesCompleteEnvironmentSnapshots(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "data", "desktop", "sessions", "aabbccddeeff0011")
+	failure := map[string]any{
+		"session_id": "aabbccddeeff0011",
+		"appid":      "wxde8ac0a21135c07d",
+		"state":      "error",
+		"failed_at":  "2026-11-29T10:00:00+08:00",
+	}
+	writeTestFile(t, filepath.Join(dir, "observation", "failure.json"), `{"session_id":"aabbccddeeff0011","appid":"wxde8ac0a21135c07d","state":"error","failed_at":"2026-11-29T10:00:00+08:00"}`)
+	writeTestFile(t, filepath.Join(dir, "worker.json"), `{"appid":"wxde8ac0a21135c07d"}`)
+	writeTestFile(t, filepath.Join(root, "runtime", "5.10.7300.414", "flue.dll"), "runtime-bytes")
+	writeTestFile(t, filepath.Join(root, "data", "bin", "versions", "v1", "wmpf-observer.exe"), "observer-bytes")
+
+	entries, manifest, err := collectDiagnosticEntries(root, dir, failure, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string][]byte{}
+	for _, e := range entries {
+		names[e.Name] = e.data
+	}
+	for _, want := range []string{"environment.json", "runtime-files.json", "bundle.json", "processes.json", "ports.json"} {
+		if _, ok := names[want]; !ok {
+			t.Fatalf("missing generated snapshot %s", want)
+		}
+	}
+	var environment diagnosticEnvironment
+	if err := json.Unmarshal(names["environment.json"], &environment); err != nil {
+		t.Fatal(err)
+	}
+	if environment.Schema != diagnosticEnvironmentSchema || environment.AppVersion != appVersion {
+		t.Fatalf("bad environment: %#v", environment)
+	}
+	if len(environment.Runtime.Checks) != 5 {
+		t.Fatalf("runtime checks = %d, want 5", len(environment.Runtime.Checks))
+	}
+	var files diagnosticRuntimeFiles
+	if err := json.Unmarshal(names["runtime-files.json"], &files); err != nil {
+		t.Fatal(err)
+	}
+	if !files.Exists || files.FileCount != 1 || files.TotalBytes != int64(len("runtime-bytes")) {
+		t.Fatalf("bad runtime inventory: %#v", files)
+	}
+	if len(files.Files) != 1 || files.Files[0].Path != "flue.dll" || files.Files[0].SHA256 != sha256Hex([]byte("runtime-bytes")) {
+		t.Fatalf("bad runtime file: %#v", files.Files)
+	}
+	if !files.HashComplete || files.TreeSHA256 == "" {
+		t.Fatalf("runtime hashes incomplete: %#v", files)
+	}
+	var bundle diagnosticBundle
+	if err := json.Unmarshal(names["bundle.json"], &bundle); err != nil {
+		t.Fatal(err)
+	}
+	foundObserver := false
+	for _, file := range bundle.Files {
+		if strings.HasSuffix(file.Path, "wmpf-observer.exe") {
+			foundObserver = true
+			if file.SHA256 != sha256Hex([]byte("observer-bytes")) {
+				t.Fatalf("observer hash mismatch: %#v", file)
+			}
+		}
+	}
+	if !foundObserver {
+		t.Fatalf("bundle missing observer: %#v", bundle.Files)
+	}
+	for _, info := range manifest.Files {
+		if info.Name == "environment.json" && info.Bytes == 0 {
+			t.Fatal("manifest entry for environment.json has zero bytes")
+		}
+	}
+}
+
 func TestReadDiagnosticFileTakesTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "large.log")
 	writeTestFile(t, path, "0123456789")

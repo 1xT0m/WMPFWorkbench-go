@@ -254,7 +254,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 **入口**：「关于」页 →「诊断日志」→「导出诊断日志（ZIP）」。选择保存位置后，会把最近一次启动失败会话打包成 ZIP；`failed_at`（支持多种时间格式）决定选取哪个会话，同秒时按文件 mtime、会话 ID 依次判定。
 
-**包含文件**：`README.txt`、`manifest.json`（含全部文件清单、大小与 SHA-256；自身哈希按 sha256 字段填固定占位符时的规范化 JSON 计算）、`missing.txt`（仅缺失时）、`events.jsonl`、`worker.json`、`failure.json`、`inputs/metadata.json`、`bridge.jsonl`、`attempt-2/worker.json`、`attempt-2/inputs/metadata.json`、`agent/*.log`、`devtools/*.log`、`ui-log.txt`。`events.jsonl` / `bridge.jsonl` 优先取会话的 `observation/` 目录，不存在时回退到会话根目录；agent 日志按文件身份去重，时间窗为失败时间前 60 分钟到后 15 分钟。
+**包含文件**：`README.txt`、`manifest.json`（含全部文件清单、大小与 SHA-256；自身哈希按 sha256 字段填固定占位符时的规范化 JSON 计算）、`missing.txt`（仅缺失时）、`environment.json`、`runtime-files.json`、`bundle.json`、`processes.json`、`ports.json`、`events.jsonl`、`worker.json`、`failure.json`、`inputs/metadata.json`、`bridge.jsonl`、`attempt-2/worker.json`、`attempt-2/inputs/metadata.json`、`agent/*.log`、`devtools/*.log`、`ui-log.txt`。`environment.json` 记录 OS/架构、路径、环境变量覆盖、Runtime 指纹、bundle、进程、端口、sidecar 与账号摘要；`runtime-files.json` 记录 Runtime 全量文件的相对路径、大小、修改时间与 SHA-256，超过哈希预算时明确 `hash_complete=false`；`bundle.json` 记录 `data/bin` 下 exe/dll 的哈希；`processes.json` / `ports.json` 记录 tasklist 与 netstat 快照。`events.jsonl` / `bridge.jsonl` 优先取会话的 `observation/` 目录，不存在时回退到会话根目录；agent 日志按文件身份去重，时间窗为失败时间前 60 分钟到后 15 分钟。
 
 **缺失容忍**：单个源文件或日志缺失、读取失败、超限时不会中断导出，原因写入 `manifest.json` 的 `missing_files` 与 `missing.txt`；其余文件照常打包。
 

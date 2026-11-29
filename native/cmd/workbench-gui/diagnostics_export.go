@@ -112,7 +112,7 @@ func (b *Backend) exportDiagnostics() (string, error) {
 	if !strings.HasSuffix(strings.ToLower(dest), ".zip") {
 		dest += ".zip"
 	}
-	entries, _, err := collectDiagnosticEntries(root, dir, failure, b.Logs())
+	entries, _, err := collectDiagnosticEntries(root, dir, failure, b.Logs(), b)
 	if err != nil {
 		b.logErr("导出诊断日志", err, sessionID)
 		return "", err
@@ -298,7 +298,7 @@ func diagnosticFailedAt(failure map[string]any, dir string) time.Time {
 	return time.Now()
 }
 
-func collectDiagnosticEntries(root, dir string, failure map[string]any, uiLogs []string) ([]diagnosticEntry, diagnosticManifest, error) {
+func collectDiagnosticEntries(root, dir string, failure map[string]any, uiLogs []string, backends ...*Backend) ([]diagnosticEntry, diagnosticManifest, error) {
 	total := int64(0)
 	entries := []diagnosticEntry{}
 	temp := os.TempDir()
@@ -326,6 +326,23 @@ func collectDiagnosticEntries(root, dir string, failure map[string]any, uiLogs [
 		})
 		total += int64(len(data))
 	}
+	addData := func(name string, value any) {
+		data, err := marshalDiagnosticJSON(value)
+		if err != nil {
+			missing = append(missing, name+"：生成失败："+err.Error())
+			return
+		}
+		data = []byte(redactDiagnosticText(string(data), root, temp))
+		if total+int64(len(data)) > diagnosticArchiveLimit {
+			missing = append(missing, fmt.Sprintf("%s：超过 %d MiB 归档上限", name, diagnosticArchiveLimit/(1<<20)))
+			return
+		}
+		entries = append(entries, diagnosticEntry{
+			Name: name, Source: "generated", Bytes: int64(len(data)), SHA256: sha256Hex(data),
+			data: data, mod: time.Now(),
+		})
+		total += int64(len(data))
+	}
 
 	add("events.jsonl", diagnosticObservationPath(dir, "events.jsonl"), diagnosticArchiveLimit)
 	add("worker.json", filepath.Join(dir, "worker.json"), diagnosticArchiveLimit)
@@ -334,6 +351,17 @@ func collectDiagnosticEntries(root, dir string, failure map[string]any, uiLogs [
 	add("bridge.jsonl", diagnosticObservationPath(dir, "bridge.jsonl"), diagnosticArchiveLimit)
 	add("attempt-2/worker.json", filepath.Join(dir, "attempt-2", "worker.json"), diagnosticArchiveLimit)
 	add("attempt-2/inputs/metadata.json", filepath.Join(dir, "attempt-2", "inputs", "metadata.json"), diagnosticArchiveLimit)
+
+	var backend *Backend
+	if len(backends) > 0 {
+		backend = backends[0]
+	}
+	environment, runtimeFiles, bundle, processes, ports := collectDiagnosticEnvironment(root, backend)
+	addData("environment.json", environment)
+	addData("runtime-files.json", runtimeFiles)
+	addData("bundle.json", bundle)
+	addData("processes.json", processes)
+	addData("ports.json", ports)
 
 	failedAt := diagnosticFailedAt(failure, dir)
 	start := failedAt.Add(-diagnosticAgentBefore)
@@ -470,6 +498,11 @@ AppID：%s
 - manifest.json：文件清单、大小与 SHA256；files 覆盖归档内全部文件（含 manifest.json 自身）。
 - missing.txt：缺失/超限文件及原因；存在缺失文件时才写入。
 - events.jsonl：原生事件流。重点看 worker.started 后 10 条事件、3 次 host.Reset 的时间戳，以及 script.error / host.spawn_error / ilink.ThirdAppLogin。
+- environment.json：OS/架构、路径、环境变量覆盖、Runtime 指纹、bundle、进程、端口、sidecar 与账号摘要。
+- runtime-files.json：Runtime 全量文件清单（相对路径、大小、修改时间、SHA256）；超过预算时 hash_complete=false，并记录已哈希字节与上限。
+- bundle.json：data/bin 与版本目录下的 exe/dll 清单及 SHA256；环境变量覆盖路径单独记录。
+- processes.json：tasklist 中工作台/微信/WMPF 相关进程快照。
+- ports.json：netstat 的 TCP 监听端口与 PID 映射。
 - worker.json：worker 启动时使用的 host、inputs、runtime 路径。
 - failure.json：工作台记录的失败状态。
 - inputs/metadata.json：本次启动的输入元数据。
