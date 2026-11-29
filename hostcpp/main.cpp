@@ -9,9 +9,28 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
+
+static std::wstring Utf8ToWide(const std::string& value) {
+    if (value.empty()) return std::wstring();
+    int needed = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (needed <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed);
+    return out;
+}
+
+static std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty()) return std::string();
+    int needed = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return std::string();
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
 
 // ---------------- 路径与常量 ----------------
 static std::wstring g_runtimeW;
@@ -681,18 +700,19 @@ int main() {
         if (*v) g_runtimeA = v;
     }
     if (g_runtimeA.empty()) {
-        char exe[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        std::string folder(exe);
-        folder = folder.substr(0, folder.find_last_of("\\/"));
-        folder = folder.substr(0, folder.find_last_of("\\/"));
-        g_runtimeA = folder + "\\runtime\\5.10.7300.414";
+        wchar_t exe[32768] = {};
+        DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (length > 0 && length < std::size(exe)) {
+            std::wstring folder(exe, length);
+            size_t cut = folder.find_last_of(L"\\/");
+            if (cut != std::wstring::npos) folder.resize(cut);
+            cut = folder.find_last_of(L"\\/");
+            if (cut != std::wstring::npos) folder.resize(cut);
+            g_runtimeA = WideToUtf8(folder + L"\\runtime\\5.10.7300.414");
+        }
     }
-    int needed = MultiByteToWideChar(CP_ACP, 0, g_runtimeA.c_str(), -1, nullptr, 0);
-    if (!needed) return 4;
-    std::vector<wchar_t> runtimePath(needed);
-    MultiByteToWideChar(CP_ACP, 0, g_runtimeA.c_str(), -1, runtimePath.data(), needed);
-    g_runtimeW.assign(runtimePath.data());
+    g_runtimeW = Utf8ToWide(g_runtimeA);
+    if (g_runtimeW.empty()) return 4;
     if (const char* v = getenv("WMPF_DATA_DIR")) { if (*v) g_dataDir = v; }
     if (const char* v = getenv("WMPF_ROOT")) {
         if (*v) g_rootDir = v;
@@ -733,7 +753,7 @@ int main() {
     //   我们一直把它设成数据目录）。WMPF_CWD 可覆盖，用于验证 g_err 是否随之变化。
     if (const char* cwdov = getenv("WMPF_CWD")) {
         if (cwdov[0]) {
-            std::wstring w(cwdov, cwdov + strlen(cwdov));
+            std::wstring w = Utf8ToWide(cwdov);
             if (SetCurrentDirectoryW(w.c_str()))
                 printf("[cfg] cwd override -> %s\n", cwdov);
             else
@@ -777,12 +797,7 @@ int main() {
     }
 
     g_extraCmd = L" --wmpf_root_dir=\"";
-    {
-        wchar_t wbuf[MAX_PATH * 2];
-        MultiByteToWideChar(CP_UTF8, 0, g_rootDir.c_str(), -1, wbuf,
-                            MAX_PATH * 2);
-        g_extraCmd += wbuf;
-    }
+    g_extraCmd += Utf8ToWide(g_rootDir);
     g_extraCmd += L"\" --enable-applet-v3";
     // CDP：给 BROWSER 加 DevTools 端口（子进程会忽略该开关）
     if (const char* cdpPort = getenv("WMPF_CDP")) {
