@@ -97,25 +97,25 @@ func (c *Client) incompatibleSidecarError() error {
 	port := c.port()
 	info, err := inspectListener(port)
 	if err != nil {
-		return fmt.Errorf("账号保活探测不通过，且无法读取占用端口 %d 的进程信息（%v）；未自动终止；请检查端口占用或更新到最新 1.0.5 后重启工作台。", port, err)
+		return fmt.Errorf("账号保活探测不通过，且无法读取占用端口 %d 的进程信息（%v）；未自动终止；请检查端口占用或更新到最新 1.0.6 后重启工作台。", port, err)
 	}
 	if !info.IsSidecar && !isSidecarImage(info.Path) {
 		return fmt.Errorf("端口 %d 被其他进程占用（PID %d，路径 %s），不是 wxapkg-dump；未自动终止；请检查端口占用。", port, info.PID, displayPath(info.Path))
 	}
-	return fmt.Errorf("检测到旧版 wxapkg-dump 正在占用端口 %d（PID %d，路径 %s）。该版本不支持账号保活接口 POST %s。请更新到最新 1.0.5 并重启工作台。", port, info.PID, displayPath(info.Path), keepAlivePath)
+	return fmt.Errorf("检测到旧版 wxapkg-dump 正在占用端口 %d（PID %d，路径 %s）。该版本不支持账号保活接口 POST %s。请更新到最新 1.0.6 并重启工作台。", port, info.PID, displayPath(info.Path), keepAlivePath)
 }
 
 func (c *Client) replaceIncompatibleSidecar(ctx context.Context) error {
 	port := c.port()
 	info, err := inspectListener(port)
 	if err != nil {
-		return fmt.Errorf("账号保活探测不通过，但无法确认占用端口 %d 的进程：%w。为避免误杀，未自动终止；请更新到最新 1.0.5 并重启工作台。", port, err)
+		return fmt.Errorf("账号保活探测不通过，但无法确认占用端口 %d 的进程：%w。为避免误杀，未自动终止；请更新到最新 1.0.6 并重启工作台。", port, err)
 	}
 	if !isManagedSidecarPath(info.Path, c.opts.ManagedDir) {
 		return fmt.Errorf("检测到疑似旧版 wxapkg-dump（PID %d，路径 %s），但该路径不在工作台数据目录 %s 内。为避免误杀，未自动终止；请手动结束该进程后重启工作台。", info.PID, displayPath(info.Path), displayPath(c.opts.ManagedDir))
 	}
 	if samePath(info.Path, c.opts.ExePath) {
-		return fmt.Errorf("检测到旧版 wxapkg-dump（PID %d，路径 %s），但工作台当前要启动的文件就是它：内置新版未成功释放，未自动终止。请重新下载最新 1.0.5 完整包并覆盖安装。", info.PID, displayPath(info.Path))
+		return fmt.Errorf("检测到旧版 wxapkg-dump（PID %d，路径 %s），但工作台当前要启动的文件就是它：内置新版未成功释放，未自动终止。请重新下载最新 1.0.6 完整包并覆盖安装。", info.PID, displayPath(info.Path))
 	}
 	// The netstat snapshot can be stale: re-resolve the image path for this PID
 	// immediately before killing so a recycled PID cannot be killed by mistake.

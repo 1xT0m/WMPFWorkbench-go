@@ -179,7 +179,7 @@ func TestCollectAndWriteDiagnosticZip(t *testing.T) {
 
 	dir := filepath.Join(root, "data", "desktop", "sessions", "ccdd112233445566")
 	writeTestFile(t, filepath.Join(dir, "observation", "events.jsonl"),
-		"{\"event\":\"worker.started\",\"pid\":4321}\n{\"event\":\"host.stdout\",\"payload\":{\"line\":\"[authcb] GetUserInfo uin=25985012628405866 status=2\"}}\n{\"event\":\"script\",\"payload\":{\"event\":\"host.Reset\"}}\n")
+		"{\"event\":\"worker.started\",\"pid\":4321}\n{\"event\":\"host.stdout\",\"payload\":{\"line\":\"[authcb] GetUserInfo uin=12345678901234567 status=2\"}}\n{\"event\":\"script\",\"payload\":{\"event\":\"host.Reset\"}}\n")
 	writeTestFile(t, filepath.Join(dir, "worker.json"), `{"session_id":"ccdd112233445566","appid":"wxde8ac0a21135c07d"}`)
 	failure := map[string]any{
 		"session_id": "ccdd112233445566",
@@ -221,7 +221,7 @@ func TestCollectAndWriteDiagnosticZip(t *testing.T) {
 		t.Fatalf("bad manifest: %#v", manifest)
 	}
 	manifestBytes, _ := json.Marshal(manifest)
-	for _, sensitive := range []string{"25985012628405866", "SUPERSECRET_TOKEN", "owabcdefghijklmnopqrst", "buhuo"} {
+	for _, sensitive := range []string{"12345678901234567", "SUPERSECRET_TOKEN", "owabcdefghijklmnopqrst", "buhuo"} {
 		for _, e := range entries {
 			if strings.Contains(string(e.data), sensitive) {
 				t.Fatalf("entry %s still contains %q: %s", e.Name, sensitive, e.data)
