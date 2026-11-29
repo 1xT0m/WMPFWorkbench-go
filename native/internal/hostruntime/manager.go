@@ -1335,6 +1335,19 @@ func ticketRejected(code int) bool {
 	return false
 }
 
+// SetWindowHidden updates the recorded effective visibility state of a session
+// after runtime-level show/hide toggling or post-two-hop target reveal.
+func (m *Manager) SetWindowHidden(id string, hidden bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.rows[id]
+	if s == nil {
+		return false
+	}
+	s.hide = hidden
+	return true
+}
+
 // CloseSession's ok=true means the close flow finished. It is NOT a claim that
 // native cleanup was verified; see cleanup_verified and cleanup_state.
 func (m *Manager) CloseSession(ctx context.Context, id string) (any, error) {

@@ -706,6 +706,19 @@ func (b *Backend) Close(session string) (any, error) {
 	return result, err
 }
 
+func (b *Backend) SetSessionWindowHidden(session string, hidden bool) (map[string]any, error) {
+	if err := b.svc.SetSessionWindowHidden(session, hidden); err != nil {
+		b.logErr("切换窗口显示", err, "session="+session)
+		return nil, err
+	}
+	if hidden {
+		b.logf("已隐藏会话 %s 小程序窗口", session)
+	} else {
+		b.logf("已恢复显示会话 %s 小程序窗口", session)
+	}
+	return map[string]any{"ok": true, "session_id": session, "hide_window": hidden}, nil
+}
+
 func (b *Backend) Sessions() []map[string]any { return b.svc.Sessions() }
 
 func (b *Backend) Tools() []ToolView {

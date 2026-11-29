@@ -220,6 +220,63 @@ func (s *Service) markTwoHop(sessionID string, fn func(*twoHopSession)) {
 	s.twoHop[sessionID] = hop
 }
 
+// SetSessionWindowHidden toggles visibility of owned mini-program windows for a
+// running session via the worker's control files, without restarting the bridge.
+func (s *Service) SetSessionWindowHidden(sessionID string, hidden bool) error {
+	if !validSessionID(sessionID) {
+		return errors.New("session_id 无效")
+	}
+	modePath := filepath.Join(os.TempDir(), "wmpf-window-mode-"+sessionID+".txt")
+	unhidePath := filepath.Join(os.TempDir(), "wmpf-unhide-"+sessionID+".flag")
+	if hidden {
+		if err := os.WriteFile(modePath, []byte("hide"), 0600); err != nil {
+			return err
+		}
+		_ = os.Remove(unhidePath)
+	} else {
+		if err := os.WriteFile(modePath, []byte("show"), 0600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(unhidePath, []byte("1"), 0600); err != nil {
+			return err
+		}
+	}
+	if setter, ok := s.Runtime.(interface {
+		SetWindowHidden(string, bool) bool
+	}); ok {
+		setter.SetWindowHidden(sessionID, hidden)
+	}
+	s.markTwoHop(sessionID, func(h *twoHopSession) {
+		h.TargetRevealed = !hidden
+	})
+	return nil
+}
+
+// finishTwoHopWindow closes the hidden bridge applet first and only reveals the
+// target mini-program window when the user did not ask to hide it. Waiting
+// briefly after CloseApplet lets the bridge HWND close before restoring windows
+// so the bridge never flashes on screen.
+func (s *Service) finishTwoHopWindow(ctx context.Context, sid string, hop *twoHopSession) {
+	s.closeBridgeSession(sid, hop.LauncherAppID)
+	hop.TargetActive = true
+	hop.BridgeClosed = true
+	if !hop.UserHideWindow {
+		timer := time.NewTimer(350 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+		_ = s.SetSessionWindowHidden(sid, false)
+		hop.TargetRevealed = true
+	}
+	s.markTwoHop(sid, func(h *twoHopSession) {
+		h.TargetActive = true
+		h.BridgeClosed = true
+		h.TargetRevealed = hop.TargetRevealed
+	})
+}
+
 // closeBridgeSession asks the owned host to call IAppletManagerV3::CloseApplet
 // for the launcher appid only. The host watches this file and never closes the
 // active target appid.
@@ -297,6 +354,10 @@ func annotateLaunch(row any, target string, hop twoHopSession) any {
 	obj["listing_state"] = hop.ListingState
 	obj["bridge_hidden"] = hop.BridgeHidden
 	obj["bridge_closed"] = hop.BridgeClosed
+	obj["requested_hide_window"] = hop.UserHideWindow
+	if hop.TargetActive {
+		obj["hide_window"] = !hop.TargetRevealed
+	}
 	return obj
 }
 
@@ -307,6 +368,8 @@ type twoHopSession struct {
 	TargetActive   bool
 	BridgeHidden   bool
 	BridgeClosed   bool
+	UserHideWindow bool
+	TargetRevealed bool
 }
 
 type Service struct {
@@ -456,6 +519,7 @@ func (s *Service) Sessions() []map[string]any {
 		row["jumped"] = targetActive
 		row["bridge_hidden"] = hop.BridgeHidden
 		row["bridge_closed"] = hop.BridgeClosed
+		row["requested_hide_window"] = hop.UserHideWindow
 	}
 	return rows
 }
@@ -645,16 +709,28 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			launchAppID = s.BridgeAppID
 			hop.LauncherAppID = s.BridgeAppID
 		}
+		userHide := false
+		if s.Config != nil {
+			if cv, cerr := s.Config.Read(); cerr == nil {
+				userHide, _ = cv["hide_miniapp_window"].(bool)
+			}
+		}
 		var hide *bool
 		if b, ok := args["hide_window"].(bool); ok {
+			userHide = b
 			hide = &b
 		}
+		hop.UserHideWindow = userHide
+		if twoHop {
+			// Always keep the temporary bridge applet hidden while jumping; once the
+			// target applet becomes active, finishTwoHopWindow restores the target
+			// window iff userHide is false.
+			hidden := true
+			hide = &hidden
+			hop.BridgeHidden = true
+		}
 		launchOnce := func() (any, error) {
-			result, err := s.Runtime.Launch(ctx, launchAppID, str(args, "path"), seconds, hide)
-			if row, ok := result.(map[string]any); ok {
-				hop.BridgeHidden, _ = row["hide_window"].(bool)
-			}
-			return result, err
+			return s.Runtime.Launch(ctx, launchAppID, str(args, "path"), seconds, hide)
 		}
 		sessionID := func(v any) string {
 			if row, ok := v.(map[string]any); ok {
@@ -698,13 +774,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					err = s.waitTargetActive(ctx, sessionID(result), target)
 				}
 				if err == nil {
-					s.markTwoHop(sessionID(result), func(h *twoHopSession) {
-						h.TargetActive = true
-						h.BridgeClosed = true
-					})
-					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
-					hop.TargetActive = true
-					hop.BridgeClosed = true
+					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
 				}
 				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
@@ -758,13 +828,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					err = s.waitTargetActive(ctx, sessionID(result), target)
 				}
 				if err == nil {
-					s.markTwoHop(sessionID(result), func(h *twoHopSession) {
-						h.TargetActive = true
-						h.BridgeClosed = true
-					})
-					s.closeBridgeSession(sessionID(result), hop.LauncherAppID)
-					hop.TargetActive = true
-					hop.BridgeClosed = true
+					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
 				}
 				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
 			}
@@ -780,6 +844,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
+		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
 		s.mu.Lock()
 		delete(s.twoHop, sid)
