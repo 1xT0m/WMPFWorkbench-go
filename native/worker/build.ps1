@@ -13,9 +13,13 @@ if (Test-Path -LiteralPath $hookPath) { $hook=[IO.File]::ReadAllText($hookPath) 
 $scanPath="$root/tools/native_xref_scan.js"
 $scan=''
 if (Test-Path -LiteralPath $scanPath) { $scan=[IO.File]::ReadAllText($scanPath) }
+$filterPath="$root/tools/devtools_filter_patch.js"
+$filter=''
+if (Test-Path -LiteralPath $filterPath) { $filter=[IO.File]::ReadAllText($filterPath) }
 $header='static const char* observationSource=R"WMPFAGENT('+ $observe +')WMPFAGENT";' + "`n" + 'static const char* debugSource=R"WMPFAGENT('+ $debug +')WMPFAGENT";'
 if ($hook) { $header += "`n" + '#define NATIVE_APPID_HOOK_SOURCE R"WMPFAGENT(' + $hook + ')WMPFAGENT"' }
 if ($scan) { $header += "`n" + '#define NATIVE_XREF_SCAN_SOURCE R"WMPFAGENT(' + $scan + ')WMPFAGENT"' }
+if ($filter) { $header += "`n" + '#define NATIVE_DEVTOOLS_FILTER_SOURCE R"WMPFAGENT(' + $filter + ')WMPFAGENT"' }
 [IO.File]::WriteAllText("$build/agents.h",$header,[Text.UTF8Encoding]::new($false))
 $vs=& "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) {throw 'MSVC x64 tools missing'}

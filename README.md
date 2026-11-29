@@ -41,6 +41,7 @@
 - **失焦 / 隐藏下投屏保活与交互**：宿主为 `WeChatAppEx` 注入 `--disable-backgrounding-occluded-windows`、`--disable-renderer-backgrounding`、`--disable-background-timer-throttling`、`--disable-features=CalculateNativeWinOcclusion`；调试桥下发 `Emulation.setFocusEmulationEnabled`，目标切换时自动重订阅 `Page.startScreencast`，并把上游 `visible:false` 改写为 `true` 转发。隐藏窗口不再出现 `The tab is inactive`，鼠标点击等输入仍被响应。
 - **多调试桥并发**：移除单会话限制（最多 16 个并发），按会话分配互不重叠的端口对（`9421/62000`、`9422/62001`…）、独立 profile 槽位与文件锁；MCP 的 `cdp_connect` / `cdp_evaluate` / `cdp_send` 支持可选 `session_id` 路由，GUI 会话行显示 CDP 端口、可切换活动桥并单独关闭，关闭 A 不影响 B。
 - **配套与验证**：`tools.json` 为 cdp 工具补充 `session_id` schema；新增端口/槽位隔离、双桥并发、二跳显隐、投屏可见性改写等自动化测试，并完成真机端到端验收（隐藏窗口收到真实 JPEG 帧、鼠标点击被 ack、双桥并发互不干扰）。
+- **DevTools Sources 可用**：修复 applet 出站消息在解析阶段被 executionContext 白名单丢弃的问题，`Debugger.scriptParsed`、脚本源码与断点/暂停事件可正常到达调试桥；Sources 面板可列出脚本、查看源码并下断点。
 - **版本与隐私**：界面版本号更新为 1.0.6；诊断导出的测试夹具不再包含真实账号标识。
 - **已知限制**：多个独立宿主用同一微信账号登录时，后登录者会挤掉先登录者的 applet；端口 / profile / CDP 层可干净共存，但同时运行多个活跃 applet 仍需每个宿主使用不同账号。
 

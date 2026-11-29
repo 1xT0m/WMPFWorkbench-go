@@ -145,6 +145,10 @@ struct Observer{
 source += "\n";
 source += NATIVE_APPID_HOOK_SOURCE;
 #endif
+#ifdef NATIVE_DEVTOOLS_FILTER_SOURCE
+source += "\n";
+source += NATIVE_DEVTOOLS_FILTER_SOURCE;
+#endif
 #ifdef NATIVE_XREF_SCAN_SOURCE
  {
   std::ifstream scanFlag(tempFlagPath("wmpf-native-xref-scan.flag"));
