@@ -506,7 +506,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if len(pk) > 0 {
 			packageSource = pk[0].Source
 		}
-		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
+		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
 	case "extract_api_surface":
 		id := str(args, "appid")
 		if id == "" {

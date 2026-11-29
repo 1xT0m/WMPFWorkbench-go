@@ -329,6 +329,7 @@ type Listing struct {
 	GameType int
 	Listed   bool
 	State    string
+	Reason   string
 	Detail   map[string]any
 }
 
@@ -362,6 +363,7 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	apps := object(object(detail["data"])["apps"])
 	if len(apps) == 0 {
 		out.State = "unlisted"
+		out.Reason = "应用宝详情未返回小程序列表"
 		return out, nil
 	}
 	for _, v := range apps {
@@ -372,14 +374,19 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	}
 	if info == nil {
 		out.State = "unlisted"
+		out.Reason = "应用宝详情未返回目标小程序"
 		return out, nil
 	}
 	out.Detail = info
 	out.AppName, _ = info["app_name"].(string)
 	out.GameType = integer(info["game_type"])
-	if integer(info["status"]) == 1 && (out.GameType == 2 || out.GameType == 3) {
+	status := integer(info["status"])
+	out.State = "unlisted"
+	if status == 1 && (out.GameType == 2 || out.GameType == 3) {
 		out.Listed = true
 		out.State = "listed"
+	} else {
+		out.Reason = fmt.Sprintf("status=%d game_type=%d 不支持直启，允许二跳", status, out.GameType)
 	}
 	return out, nil
 }
