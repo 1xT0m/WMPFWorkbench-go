@@ -76,11 +76,21 @@ try {
 
 # 4. Package: the self-contained GUI executable plus notices.
 $trim = Join-Path $root (Join-Path $Out 'trim')
+if (Test-Path -LiteralPath $trim) {
+    Remove-Item -LiteralPath $trim -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $trim | Out-Null
 Copy-Item (Join-Path $build 'wmpf-gui.exe') $trim -Force
 Copy-Item (Join-Path $root 'LICENSE') $trim -Force
 Copy-Item (Join-Path $root 'NOTICE') $trim -Force
 Copy-Item (Join-Path $root 'docs\THIRD_PARTY_NOTICES.md') $trim -Force
+
+$allowed = @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'wmpf-gui.exe')
+$actual = @(Get-ChildItem -LiteralPath $trim -File | ForEach-Object { $_.Name } | Sort-Object)
+$unexpected = @($actual | Where-Object { $_ -notin $allowed })
+if ($unexpected.Count -gt 0) {
+    throw ("release staging contains unexpected files: " + ($unexpected -join ', '))
+}
 
 $manifest = Get-ChildItem $trim -File | ForEach-Object {
     [pscustomobject]@{ name = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
