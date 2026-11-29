@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,18 @@ import (
 	"wmpfworkbench/internal/launch"
 	"wmpfworkbench/internal/process"
 )
+
+func portFromAddress(addr string) int {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return value
+}
 
 type MintFunc func(context.Context, string, string, string) (map[string]any, error)
 type MintLoginBufferFunc func(context.Context, string, bool) error
@@ -291,7 +304,13 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 		probe, e := net.Listen("tcp", addr)
 		if e != nil {
 			release()
-			return nil, errors.New("调试端口已占用")
+			message := fmt.Sprintf("调试端口已占用：%s", addr)
+			if port := portFromAddress(addr); port > 0 {
+				if owner := listenerOwner(port); owner != "" {
+					message += "（" + owner + "）"
+				}
+			}
+			return nil, errors.New(message)
 		}
 		probe.Close()
 	}

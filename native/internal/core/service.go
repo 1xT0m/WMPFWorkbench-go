@@ -428,6 +428,9 @@ func (s *Service) Close() {
 	if s.Runtime != nil {
 		s.Runtime.Close()
 	}
+	if s.Dump != nil {
+		s.Dump.Stop()
+	}
 	s.Jobs.Close()
 }
 func (s *Service) Sessions() []map[string]any {
