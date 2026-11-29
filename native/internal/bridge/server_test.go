@@ -735,3 +735,86 @@ func TestScreencastResubscribesOnNewTargetSetup(t *testing.T) {
 		t.Fatalf("expected visible=true broadcast after target switch, got %+v", vis)
 	}
 }
+
+func TestBrowserEndpointRoutesCommandsAndSessionIDs(t *testing.T) {
+	b, err := Start(context.Background(), "127.0.0.1:0", "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	dial := func(url string) *websocket.Conn {
+		ws, _, err := websocket.DefaultDialer.Dial(url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+		return ws
+	}
+	target := dial("ws://" + b.TargetAddress())
+	defer target.Close()
+	browser := dial("ws://" + b.CDPAddress() + "/browser")
+	defer browser.Close()
+
+	if err := browser.WriteJSON(map[string]any{"id": 1, "method": "Target.getTargets", "params": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err := target.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cmd map[string]any
+	if err = json.Unmarshal([]byte(f.Payload), &cmd); err != nil || cmd["method"] != "Target.getTargets" {
+		t.Fatalf("browser command not forwarded: %v %v", cmd, err)
+	}
+	reply, _ := json.Marshal(map[string]any{"id": cmd["id"], "result": map[string]any{"targetInfos": []any{}}})
+	encoded, _ := Encode(1, "chromeDevtoolsResult", string(reply))
+	if err = target.WriteMessage(websocket.BinaryMessage, encoded); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err = browser.ReadJSON(&got); err != nil || got["id"] != float64(1) {
+		t.Fatalf("browser reply not routed: %v %v", got, err)
+	}
+
+	if err = browser.WriteJSON(map[string]any{"id": 2, "method": "Runtime.evaluate",
+		"params": map[string]any{"expression": "location.href"}, "sessionId": "S1"}); err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err = target.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err = Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionCmd map[string]any
+	if err = json.Unmarshal([]byte(f.Payload), &sessionCmd); err != nil || sessionCmd["sessionId"] != "S1" {
+		t.Fatalf("sessionId not forwarded: %v %v", sessionCmd, err)
+	}
+	reply, _ = json.Marshal(map[string]any{"id": sessionCmd["id"], "result": map[string]any{}, "sessionId": "S1"})
+	encoded, _ = Encode(2, "chromeDevtoolsResult", string(reply))
+	if err = target.WriteMessage(websocket.BinaryMessage, encoded); err != nil {
+		t.Fatal(err)
+	}
+	var sessionReply map[string]any
+	if err = browser.ReadJSON(&sessionReply); err != nil || sessionReply["sessionId"] != "S1" {
+		t.Fatalf("sessionId not preserved in reply: %v %v", sessionReply, err)
+	}
+
+	b.mu.Lock()
+	flagged := false
+	for p := range b.clients {
+		if p.browser {
+			flagged = true
+		}
+	}
+	b.mu.Unlock()
+	if !flagged {
+		t.Fatal("/browser peer not marked browser-level")
+	}
+}

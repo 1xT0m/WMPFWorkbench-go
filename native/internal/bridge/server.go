@@ -16,8 +16,9 @@ import (
 )
 
 type peer struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+	ws      *websocket.Conn
+	mu      sync.Mutex
+	browser bool
 }
 
 func (p *peer) send(kind int, data []byte) error {
@@ -295,13 +296,13 @@ func (b *Server) acceptClient(w http.ResponseWriter, r *http.Request) {
 		case "/", "/json/version":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Browser": "WMPF owned runtime", "Protocol-Version": "1.3",
-				"webSocketDebuggerUrl": "ws://" + r.Host,
+				"webSocketDebuggerUrl": "ws://" + r.Host + "/browser",
 			})
 			return
 		case "/json/list":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id": "owned-runtime", "type": "page", "title": "WMPF owned runtime",
-				"url": "ws://" + r.Host, "webSocketDebuggerUrl": "ws://" + r.Host,
+				"url": "ws://" + r.Host + "/browser", "webSocketDebuggerUrl": "ws://" + r.Host + "/browser",
 			}})
 			return
 		}
@@ -310,6 +311,11 @@ func (b *Server) acceptClient(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	// /browser is the browser-level endpoint: DevTools connects there to get
+	// its own target selector and attach targets with flat sessions. The
+	// message path is identical (same runtime channel, sessionId passes
+	// through unchanged).
+	p.browser = strings.HasPrefix(r.URL.Path, "/browser")
 	b.mu.Lock()
 	b.clients[p] = true
 	b.mu.Unlock()

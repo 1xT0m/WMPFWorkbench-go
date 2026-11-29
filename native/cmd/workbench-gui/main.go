@@ -915,7 +915,10 @@ func (b *Backend) stopDevtoolsFrontendLocked() {
 func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	queryEndpoint := cdpEndpointForQuery(endpoint)
 	frontendURL := func(port string) string {
-		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint
+		// /browser makes DevTools connect at browser level, so its own target
+		// selector appears (multiple preload/webview targets can be attached).
+		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint +
+			"/browser&targetType=browser"
 	}
 	b.mu.Lock()
 	cmd, port, profile := b.devtoolsFrontend, b.devtoolsPort, b.devtoolsProfile
