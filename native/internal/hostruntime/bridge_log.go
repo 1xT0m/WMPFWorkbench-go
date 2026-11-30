@@ -1,6 +1,7 @@
 package hostruntime
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"sync"
@@ -11,11 +12,19 @@ import (
 // machine ignores. The observer worker writes observation/events.jsonl from a
 // different process, so this channel is a separate append-only file.
 // Only diagnostic metadata is logged: never CDP payloads, cookies or tickets.
+//
+// Writes are buffered and flushed periodically instead of an fsync per event.
+// A busy mini program emits hundreds of Network/Debugger events per second, and
+// a synchronous fsync on each one stalled the CDP path by seconds, which made
+// DevTools' Network panel lag far behind real traffic.
 type eventLog struct {
 	mu     sync.Mutex
 	f      *os.File
+	w      *bufio.Writer
 	began  time.Time
 	closed bool
+	done   chan struct{}
+	once   sync.Once
 }
 
 func newEventLog(path string) (*eventLog, error) {
@@ -23,7 +32,33 @@ func newEventLog(path string) (*eventLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &eventLog{f: f, began: time.Now()}, nil
+	l := &eventLog{
+		f:     f,
+		w:     bufio.NewWriterSize(f, 64*1024),
+		began: time.Now(),
+		done:  make(chan struct{}),
+	}
+	go l.flushLoop()
+	return l, nil
+}
+
+// flushLoop drains the buffer every 200ms so logs stay near real time without
+// paying a disk sync for every single event.
+func (l *eventLog) flushLoop() {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			l.mu.Lock()
+			if !l.closed {
+				_ = l.w.Flush()
+			}
+			l.mu.Unlock()
+		case <-l.done:
+			return
+		}
+	}
 }
 
 func (l *eventLog) Log(event string, payload map[string]any) {
@@ -40,16 +75,18 @@ func (l *eventLog) Log(event string, payload map[string]any) {
 	if l.closed {
 		return
 	}
-	l.f.Write(append(data, '\n'))
-	l.f.Sync()
+	_, _ = l.w.Write(append(data, '\n'))
 }
 
 func (l *eventLog) Close() {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return
 	}
 	l.closed = true
-	l.f.Close()
+	_ = l.w.Flush()
+	_ = l.f.Close()
+	l.mu.Unlock()
+	l.once.Do(func() { close(l.done) })
 }

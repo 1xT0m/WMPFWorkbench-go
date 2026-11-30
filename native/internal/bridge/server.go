@@ -495,7 +495,7 @@ func (b *Server) upstream(source *peer, raw []byte, meta frameMeta) {
 	var method, sessionID string
 	json.Unmarshal(message["method"], &method)
 	json.Unmarshal(message["sessionId"], &sessionID)
-	b.count("event:" + method)
+	eventCount := b.count("event:" + method)
 	b.mu.Lock()
 	if b.activeTarget != source {
 		b.mu.Unlock()
@@ -534,7 +534,12 @@ func (b *Server) upstream(source *peer, raw []byte, meta frameMeta) {
 			}
 		}
 	}
-	b.log("bridge.event", fields)
+	// Sampling high-frequency events keeps log I/O off the hot path: a busy
+	// page emits many Network.* events per second and writing each one delayed
+	// forwarding to DevTools.
+	if eventCount <= 5 || eventCount%200 == 0 {
+		b.log("bridge.event", fields)
+	}
 	b.count("broadcast")
 	for _, p := range clients {
 		p.send(websocket.TextMessage, forward)
