@@ -599,11 +599,17 @@ func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any
 	s.mu.Unlock()
 	res, err := s.connect(ctx, ws, "")
 	if err != nil {
-		return nil, err
+		return map[string]any{"ok": false, "session_id": sid, "cdp_websocket": ws,
+			"error": "会话调试桥不可用（可能已关闭）: " + err.Error()}, nil
 	}
 	if m, ok := res.(map[string]any); ok {
 		m["session_id"] = sid
 		m["cdp_websocket"] = ws
+		if available, _ := m["ok"].(bool); !available {
+			if reason, _ := m["error"].(string); reason != "" {
+				m["error"] = "会话调试桥不可用（可能已关闭）: " + reason
+			}
+		}
 		return m, nil
 	}
 	return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws}, nil
