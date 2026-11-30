@@ -145,7 +145,7 @@
   },
   {
     "name": "jump_mini_program",
-    "description": "在已启动并已 cdp_connect 的小程序内，通过真实按钮事件触发 wx.navigateToMiniProgram 跳到任意目标 AppID，并自动点击确认框。用于绕过独立 launch 的应用宝收录限制；目标通过小程序内跳转打开后，active_appid/jumped 会切换，CDP 继续路由到当前目标。\n\n需要先 launch 一个带可用跳转入口的来源小程序（如茶颜悦色），再 cdp_connect。target_appid 必须是 wx + 16 位小写十六进制。auto_confirm=true 时会按 selector/文本查找确认控件并注入真实点击事件。",
+    "description": "在已启动并已 cdp_connect 的小程序内，通过真实按钮事件触发 wx.navigateToMiniProgram 跳到任意目标 AppID，并自动点击确认框。用于绕过独立 launch 的应用宝收录限制；目标通过小程序内跳转打开后，active_appid/jumped 会切换，CDP 继续路由到当前目标。\n\n需要先 launch 一个带可用跳转入口的来源小程序，再 cdp_connect。target_appid 必须是 wx + 16 位小写十六进制。auto_confirm=true 时会按 selector/文本查找确认控件并注入真实点击事件。",
     "inputSchema": {
       "properties": {
         "target_appid": {
@@ -263,7 +263,7 @@
   },
   {
     "name": "cdp_evaluate",
-    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 原始结果（returnByValue=true）。\n\n    expression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在\n    iframe 里，先取 document.querySelectorAll('iframe')[0].contentWindow 再访问\n    wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\n\n    by_value=false 时返回完整 CDP 结果（对象/函数可拿 objectId，用于 setBreakpointOnFunctionCall 等）。",
+    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 结果（默认 returnByValue=true）。\n\n    expression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在\n    iframe 里，先取 document.querySelectorAll('iframe')[0].contentWindow 再访问\n    wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\n\n    by_value=false 时返回完整 CDP 结果（对象/函数可拿 objectId，用于 setBreakpointOnFunctionCall 等）。",
     "inputSchema": {
       "properties": {
         "expression": {
@@ -292,7 +292,7 @@
   },
   {
     "name": "cdp_send",
-    "description": "原生 CDP 透传；Page.getFrameTree 因引擎已确认缺陷被明确拒绝。\n\n    异步事件不随命令返回，请用 cdp_events 读取；读取前需先经本工具显式\n    发送对应域的 *.enable（如 Runtime.enable / Network.enable）。\n    ",
+    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\n\n    Page.getFrameTree 因引擎已确认缺陷被明确拒绝。\n\n    异步事件不随命令返回，请用 cdp_events 读取；读取前需先经本工具显式\n    发送对应域的 *.enable（如 Runtime.enable / Network.enable）。\n    ",
     "inputSchema": {
       "properties": {
         "method": {
@@ -455,7 +455,7 @@
   },
   {
     "name": "decrypt_wxapkg",
-    "description": "离线解密本机 V1MMWX 小程序包并还原工程目录。\n\n异步任务：start 立即返回 task_id，status 轮询，list 查看，cancel 终止。\nappid 可省略：省略时使用当前活动会话的 active_appid；二跳打开的未收录小程序已经下载到 runtime-profile，可直接用本工具解密，不需要先 export。\nsource=auto（默认）扫描本机运行态包；source=runtime_profile 仅使用运行态包。version 省略取最新版本。\n仅处理本地包副本，不接触运行中的微信/应用宝进程；仅限分析本人所有或已获授权的包。",
+    "description": "离线解密本机 V1MMWX 小程序包并还原工程目录。\n\n异步任务：start 立即返回 task_id，status 轮询，list 查看，cancel 终止。\nappid 可省略：省略时使用当前活动会话的 active_appid；二跳打开的未收录小程序已经下载到 runtime-profile，可直接用本工具解密，不需要先 export。\nsource=auto（默认）扫描本机运行态包；source=runtime_profile 仅使用运行态包。version 省略取最新版本。\n仅处理本地包副本，不接触运行中的微信/应用宝进程。",
     "inputSchema": {
       "properties": {
         "action": {
@@ -583,8 +583,9 @@
       "properties": {
         "include_processes": {
           "default": false,
-          "title": "Include Processes",
-          "type": "boolean"
+          "title": "包含进程快照",
+          "type": "boolean",
+          "description": "返回会话相关进程列表"
         },
         "include_diagnostics": {
           "type": "boolean",
@@ -774,7 +775,7 @@
       "properties": {
         "name": {
           "type": "string",
-          "description": "名称",
+          "description": "云函数名称（对应已捕获记录）",
           "title": "名称"
         },
         "data": {
@@ -799,7 +800,7 @@
         },
         "source": {
           "type": "string",
-          "description": "数据来源",
+          "description": "JavaScript 源码文本",
           "title": "来源"
         },
         "match": {
@@ -947,7 +948,7 @@
         },
         "name": {
           "type": "string",
-          "description": "名称",
+          "description": "API 名称（对应已捕获记录）",
           "default": "",
           "title": "名称"
         },
@@ -981,7 +982,7 @@
         },
         "method": {
           "type": "string",
-          "description": "CDP 方法名",
+          "description": "导航方式：reLaunch/switchTab/redirectTo/navigateTo；省略时按安全回退链选择",
           "default": "",
           "title": "方法"
         }
