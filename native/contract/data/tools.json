@@ -48,7 +48,7 @@
   },
   {
     "name": "get_app_detail",
-    "description": "单个 appid 的本地全貌：包清单、本地态、图标、明文材料计数与基础库。appid 可省略，省略时使用当前活动会话 active_appid。\n如果需要工程源码，优先用 decrypt_wxapkg；不要对已经本地存在的二跳目标重复 export。",
+    "description": "单个 appid 的本地全貌：包清单、应用宝上架状态、本地索引、明文材料计数与基础库。appid 可省略，省略时使用当前活动会话 active_appid。\n如果需要工程源码，优先用 decrypt_wxapkg；不要对已经本地存在的二跳目标重复 export。",
     "inputSchema": {
       "properties": {
         "appid": {
@@ -192,7 +192,7 @@
   },
   {
     "name": "cdp_local_targets",
-    "description": "默认发现自产会话调试桥；传入 HTTP base 则使用标准 Chromium 发现接口。\n\n    每个目标返回 appid（当前实际渲染的小程序）、launched_appid（本次 launch 指定的）\n    与 jumped（是否发生了小程序间跳转）。当 jumped=true 时，appid 与 launched_appid 不同：\n    该小程序是通过当前小程序内的跳转打开的，可能并未在应用宝上架，但其调试通道同样可用\n    （webSocketDebuggerUrl 是同一个桥端口，CDP 会转发给当前活跃的小程序）。\n\n    切换/挂载非活动 target：cdp_send 调用 Target.attachToTarget {targetId, flatten:true} 取 sessionId，之后 cdp_send 传 cdp_session_id 即路由到该 target（浏览器侧可直接打开 /browser 端点让 DevTools 自带 target 选择器）。",
+    "description": "默认发现自产会话调试桥；传入 HTTP base 则使用标准 Chromium 发现接口。\n\n    每个目标返回 id、type、webSocketDebuggerUrl、appid（当前实际渲染的小程序）、launched_appid（本次 launch 指定的）\n    与 jumped（是否发生了小程序间跳转）。当 jumped=true 时，appid 与 launched_appid 不同：\n    该小程序是通过当前小程序内的跳转打开的，可能并未在应用宝上架，但其调试通道同样可用\n    （webSocketDebuggerUrl 是同一个桥端口，CDP 会转发给当前活跃的小程序）。\n\n    切换/挂载非活动 target：cdp_send 调用 Target.attachToTarget {targetId, flatten:true} 取 sessionId，之后 cdp_send 传 cdp_session_id 即路由到该 target（浏览器侧可直接打开 /browser 端点让 DevTools 自带 target 选择器）。",
     "inputSchema": {
       "properties": {
         "base": {
@@ -208,7 +208,7 @@
   },
   {
     "name": "cdp_connect",
-    "description": "连接 CDP 目标并缓存会话；重连会关闭上一次连接。\n\n    默认 base=ws://127.0.0.1:62000 直连自产宿主调试桥。target_substr 仅在\n    base 为 HTTP 发现地址（如 http://127.0.0.1:9222）时生效；默认参数下无效。\n    会话内发生小程序跳转后无需重连：桥会转发给新的活跃小程序，但旧的 JS 上下文\n    已销毁，需重新执行 Runtime.enable 并重新建立 context。",
+    "description": "连接 CDP 目标并缓存会话；重连会关闭上一次连接。\n\n    省略 base 时自动使用当前会话的调试桥 ws（多会话各有端口，如 62000/62001）；62000 只是兜底。target_substr 仅在\n    base 为 HTTP 发现地址（如 http://127.0.0.1:9222）时生效；默认参数下无效。\n    会话内发生小程序跳转后无需重连：桥会转发给新的活跃小程序，但旧的 JS 上下文\n    已销毁，需重新执行 Runtime.enable 并重新建立 context。",
     "inputSchema": {
       "properties": {
         "target_substr": {
@@ -273,7 +273,7 @@
   },
   {
     "name": "cdp_send",
-    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\n\n    Page.getFrameTree 因引擎已确认缺陷被明确拒绝。\n\n    异步事件不随命令返回，请用 cdp_events 读取；读取前需先经本工具显式\n    发送对应域的 *.enable（如 Runtime.enable / Network.enable）。\n    ",
+    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\n\n    Page.getFrameTree 因引擎已确认缺陷被明确拒绝。\n\n    异步事件不随命令返回，请用 cdp_events 读取。Runtime 已由桥自动 enable；Network 等其他域需先发送 *.enable。\n    ",
     "inputSchema": {
       "properties": {
         "method": {
@@ -317,7 +317,7 @@
   },
   {
     "name": "cdp_events",
-    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或 Network.* 等域前缀列表。\n\n    since 省略从最早保留事件读；now 立即返回当前游标，之后传 next_cursor 续读。\n    游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\n    limit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。\n    gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\n    先通过 cdp_send 显式 Runtime.enable/Network.enable；只返回目标实际发出的事件。\n    ",
+    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或 Network.* 等域前缀列表。\n\n    since 省略从最早保留事件读；now 立即返回当前游标，之后传 next_cursor 续读。\n    游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\n    limit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。\n    gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\n    Runtime 已由桥在 setup 时自动 enable；Network 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。\n    ",
     "inputSchema": {
       "properties": {
         "method_filter": {
@@ -372,7 +372,7 @@
   },
   {
     "name": "cdp_scripts",
-    "description": "脚本清单，或按 script_id / url 分页读取源码。先 cdp_send 发送 Debugger.enable。\n\n    当前引擎已放行 Debugger.scriptParsed：清单返回全部脚本（servicewechat 业务脚本与运行时内置脚本），count>0；按 url 或 script_id 均可查。读取按 offset / max_bytes（1–40000）分页，返回 total_bytes / truncated / next_offset；单个脚本可能数百 KB 到数 MB，需按页拼接。离线还原工程目录用 decrypt_wxapkg。",
+    "description": "脚本清单，或按 script_id / url 分页读取源码。桥在 setup 时已自动启用 Runtime/Debugger，无需手动 cdp_send Debugger.enable。\n\n    当前引擎已放行 Debugger.scriptParsed：清单返回全部脚本（servicewechat 业务脚本与运行时内置脚本），count>0；按 url 或 script_id 均可查。读取按 offset / max_bytes（1–40000）分页，返回 total_bytes / truncated / next_offset；单个脚本可能数百 KB 到数 MB，需按页拼接。离线还原工程目录用 decrypt_wxapkg。",
     "inputSchema": {
       "properties": {
         "script_id": {
@@ -586,7 +586,7 @@
           "default": false,
           "title": "包含进程快照",
           "type": "boolean",
-          "description": "返回会话相关进程列表"
+          "description": "返回会话相关进程列表；native 进程清单尚未接入，通常为空数组并带 diagnostics_note"
         },
         "include_diagnostics": {
           "type": "boolean",
@@ -1102,7 +1102,7 @@
   },
   {
     "name": "scan.run",
-    "description": "扫描当前打开小程序的已还原源码；path 可省略，默认使用当前目标。",
+    "description": "扫描当前打开小程序的已还原源码；path 可省略，默认使用当前目标。若源码尚未还原，会先自动提交解密任务并返回 action=decrypt_started，完成后再扫描。",
     "inputSchema": {
       "type": "object",
       "properties": {
