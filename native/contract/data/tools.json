@@ -460,6 +460,209 @@
     }
   },
   {
+    "name": "fetch",
+    "description": "请求拦截（CDP Fetch 域）。enable 只暂停匹配 patterns 的请求，不会全局卡住页面；每个被暂停的请求若在 auto_continue_ms（默认 40000）内没有被处理，会自动 continue 放行。list 查看当前挂起的请求；continue 放行（可改 url/method/post_data）；fail 直接失败；fulfill 返回伪造响应（status/headers/body）；disable 关闭并释放所有挂起请求。\n注意：微信 wx.request 默认 60s 超时，自动放行时间必须小于它；只拦截需要的 URL，避免影响首屏请求。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "action": {
+          "type": "string",
+          "title": "操作",
+          "enum": [
+            "enable",
+            "disable",
+            "list",
+            "continue",
+            "fail",
+            "fulfill"
+          ],
+          "description": "操作类型，默认 list"
+        },
+        "patterns": {
+          "type": "array",
+          "title": "拦截模式",
+          "items": {
+            "type": "string"
+          },
+          "description": "enable 用：urlPattern 列表，如 [\"*api/login*\"]；省略则拦截全部"
+        },
+        "auto_continue_ms": {
+          "type": "integer",
+          "title": "自动放行毫秒",
+          "description": "enable 用：超时自动 continue，默认 40000，范围 1000..120000"
+        },
+        "request_id": {
+          "type": "string",
+          "title": "请求 ID",
+          "description": "continue/fail/fulfill 用：from list"
+        },
+        "url": {
+          "type": "string",
+          "title": "改写 URL",
+          "description": "continue 用"
+        },
+        "method": {
+          "type": "string",
+          "title": "改写方法",
+          "description": "continue 用"
+        },
+        "post_data": {
+          "type": "string",
+          "title": "改写请求体",
+          "description": "continue 用"
+        },
+        "error_reason": {
+          "type": "string",
+          "title": "失败原因",
+          "description": "fail 用，默认 Failed"
+        },
+        "status": {
+          "type": "integer",
+          "title": "响应状态码",
+          "description": "fulfill 用，默认 200"
+        },
+        "headers": {
+          "type": "array",
+          "title": "响应头",
+          "items": {
+            "type": "object"
+          },
+          "description": "fulfill 用：[{name,value}]"
+        },
+        "body": {
+          "type": "string",
+          "title": "响应体",
+          "description": "fulfill 用"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "network",
+    "description": "结构化网络请求记录查询（基于 CDP Network 事件，按连接累积到内存表）。list 支持 url_regex / url_contains / method / status_min / type / only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看单个请求详情（可选 include_body 取响应体、include_post_data 取请求体）；search 支持 scope=url|request|response|all 搜索，regex=true 时按正则匹配；clear 清空。\n记录存内存，不落盘；需要落盘用 netlog（XWeb.NetLogStart 写 <wmpf_root>/log/net-export）。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "action": {
+          "type": "string",
+          "title": "操作",
+          "enum": [
+            "list",
+            "get",
+            "search",
+            "clear"
+          ],
+          "description": "默认 list"
+        },
+        "url_regex": {
+          "type": "string",
+          "title": "URL 正则",
+          "description": "list 用"
+        },
+        "url_contains": {
+          "type": "string",
+          "title": "URL 包含",
+          "description": "list 用"
+        },
+        "method": {
+          "type": "string",
+          "title": "方法",
+          "description": "list 用，如 GET/POST"
+        },
+        "status_min": {
+          "type": "integer",
+          "title": "状态码下限",
+          "description": "list 用"
+        },
+        "type": {
+          "type": "string",
+          "title": "资源类型",
+          "description": "list 用，如 XHR/Fetch/Script"
+        },
+        "only_failed": {
+          "type": "boolean",
+          "title": "只看失败",
+          "description": "list 用"
+        },
+        "sort_by": {
+          "type": "string",
+          "title": "排序字段",
+          "enum": [
+            "time",
+            "size",
+            "status",
+            "duration",
+            "url"
+          ],
+          "description": "默认 time"
+        },
+        "order": {
+          "type": "string",
+          "title": "排序方向",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "description": "默认 asc"
+        },
+        "offset": {
+          "type": "integer",
+          "title": "偏移",
+          "description": "list 用"
+        },
+        "limit": {
+          "type": "integer",
+          "title": "数量",
+          "description": "list 1..500 默认 100；search 1..100 默认 20"
+        },
+        "request_id": {
+          "type": "string",
+          "title": "请求 ID",
+          "description": "get 用"
+        },
+        "include_body": {
+          "type": "boolean",
+          "title": "包含响应体",
+          "description": "get 用"
+        },
+        "include_post_data": {
+          "type": "boolean",
+          "title": "包含请求体",
+          "description": "get 用"
+        },
+        "pattern": {
+          "type": "string",
+          "title": "搜索内容",
+          "description": "search 用"
+        },
+        "regex": {
+          "type": "boolean",
+          "title": "正则匹配",
+          "description": "search 用"
+        },
+        "scope": {
+          "type": "string",
+          "title": "搜索范围",
+          "enum": [
+            "url",
+            "request",
+            "response",
+            "all"
+          ],
+          "description": "search 用，默认 url"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
     "name": "console.list",
     "description": "结构化读取小程序运行时的 console 输出（Runtime.consoleAPICalled）。返回 level、拼好的 text、带类型的 args，以及调用栈。用 next_cursor 续读增量。比 cdp_events 直接读原始事件省去解析步骤。",
     "inputSchema": {
