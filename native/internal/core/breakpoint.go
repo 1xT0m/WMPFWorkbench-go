@@ -104,10 +104,10 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	}
 	// Install the breakpoint BEFORE running the source, otherwise the script
 	// has already finished and the breakpoint can never be hit.
-	pattern := name + `.js`
-	if !strings.Contains(name, ".") {
-		pattern = name + `\\.js`
-	}
+	// QuoteMeta turns "." into "\." so the regex matches the literal file name.
+	// Using "\\.js" (two backslashes) would match a backslash then any char and
+	// never resolve against "name.js".
+	pattern := regexp.QuoteMeta(name) + `\.js`
 	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpointByUrl", map[string]any{
 		"urlRegex": pattern, "lineNumber": line, "columnNumber": column,
 	})
