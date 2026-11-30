@@ -29,10 +29,12 @@ type NetworkTool struct {
 	bodyCh   chan string
 	bodyOnce sync.Once
 	caching  atomic.Uint64
+	policy   cachePolicy
 }
 
 func newNetworkTool() *NetworkTool {
-	return &NetworkTool{active: map[string]*netdb.Record{}, bodyCh: make(chan string, 512)}
+	return &NetworkTool{active: map[string]*netdb.Record{}, bodyCh: make(chan string, 512),
+		policy: defaultCachePolicy()}
 }
 
 func (n *NetworkTool) resetFor(conn *cdp.Session) {
@@ -100,6 +102,10 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return n.search(ctx, svc, store, args)
 	case "body":
 		return n.body(ctx, svc, store, args)
+	case "diff":
+		return n.diff(ctx, store, args)
+	case "config":
+		return n.config(args), nil
 	case "clear":
 		appid := sessionOr(args, n.appid)
 		session := str(args, "session_id")
@@ -235,7 +241,7 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 		rec.FinishedMS = now
 		rec.DurationMS = rec.FinishedMS - rec.StartedMS
 		delete(n.active, id)
-		if shouldCacheBody(rec) {
+		if n.shouldCacheBodyFor(rec) {
 			select {
 			case n.bodyCh <- id:
 			default:
@@ -266,18 +272,22 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	// request is visible in this same call.
 	store.Flush(2 * time.Second)
 	q := netdb.Query{
-		SessionID:   session,
-		AppID:       appid,
-		URLRegex:    str(args, "url_regex"),
-		URLContains: str(args, "url_contains"),
-		Method:      str(args, "method"),
-		Type:        str(args, "type"),
-		StatusMin:   integer(args, "status_min"),
-		OnlyFailed:  boolArg(args, "only_failed"),
-		SortBy:      str(args, "sort_by"),
-		Desc:        strings.EqualFold(str(args, "order"), "desc"),
-		Offset:      integer(args, "offset"),
-		Limit:       integer(args, "limit"),
+		SessionID:      session,
+		AppID:          appid,
+		URLRegex:       str(args, "url_regex"),
+		URLContains:    str(args, "url_contains"),
+		Method:         str(args, "method"),
+		Type:           str(args, "type"),
+		StatusMin:      integer(args, "status_min"),
+		OnlyFailed:     boolArg(args, "only_failed"),
+		SinceMS:        int64(integer(args, "since_ms")),
+		UntilMS:        int64(integer(args, "until_ms")),
+		HeaderContains: str(args, "header_contains"),
+		Intercepted:    boolArg(args, "intercepted"),
+		SortBy:         str(args, "sort_by"),
+		Desc:           strings.EqualFold(str(args, "order"), "desc"),
+		Offset:         integer(args, "offset"),
+		Limit:          integer(args, "limit"),
 	}
 	if q.Offset < 0 {
 		q.Offset = 0
@@ -293,8 +303,12 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	for i := range records {
 		items = append(items, recordSummary(&records[i]))
 	}
+	next := q.Offset + len(records)
+	if next > total {
+		next = total
+	}
 	return map[string]any{"ok": true, "total": total, "offset": q.Offset, "limit": q.Limit,
-		"items": items, "dropped": store.Dropped(), "written": store.Written(),
+		"next_offset": next, "items": items, "dropped": store.Dropped(), "written": store.Written(),
 		"storage": "sqlite", "note": "记录持久化在 data/desktop/network.db；dropped 为写入队列满时丢弃的数量"}, nil
 }
 
@@ -379,16 +393,34 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 		"note": "response 搜索只覆盖已缓存响应体的请求；用 get?include_body=true 先缓存"}, nil
 }
 
-// shouldCacheBody captures both text and binary payloads up to the limit so
-// binary previews and body ranges work without a live runtime.
-func shouldCacheBody(rec *netdb.Record) bool {
-	if rec == nil {
+// cachePolicy controls background response body capture.
+type cachePolicy struct {
+	enabled  bool
+	maxBytes int64
+	types    []string // lowercase content-type substrings; empty means all
+}
+
+func (p cachePolicy) allows(rec *netdb.Record) bool {
+	if !p.enabled || rec == nil {
 		return false
 	}
-	if rec.Bytes > 8*1024*1024 {
+	if p.maxBytes > 0 && rec.Bytes > p.maxBytes {
 		return false
 	}
-	return true
+	if len(p.types) == 0 {
+		return true
+	}
+	mime := strings.ToLower(rec.MimeType)
+	for _, t := range p.types {
+		if strings.Contains(mime, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultCachePolicy() cachePolicy {
+	return cachePolicy{enabled: true, maxBytes: 8 * 1024 * 1024}
 }
 
 // bodyWorker caches response bodies in the background with bounded concurrency.
@@ -592,6 +624,39 @@ func base64Decode(text string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(text)
 }
 
+// config reads or updates the background body cache policy.
+func (n *NetworkTool) config(args map[string]any) map[string]any {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if v, ok := args["cache_body"]; ok {
+		n.policy.enabled = v == true
+	}
+	if v, ok := args["cache_max_bytes"]; ok {
+		n.policy.maxBytes = int64(intValue(v))
+	}
+	if list, ok := args["cache_types"].([]any); ok {
+		types := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok && s != "" {
+				types = append(types, strings.ToLower(s))
+			}
+		}
+		n.policy.types = types
+	}
+	return map[string]any{"ok": true, "cache_body": n.policy.enabled,
+		"cache_max_bytes": n.policy.maxBytes, "cache_types": n.policy.types,
+		"cached_bodies": n.caching.Load(),
+		"note": "cache_types 为空表示缓存所有类型；只影响后台自动缓存，get?include_body 仍可按需抓取"}
+}
+
+// shouldCacheBodyFor applies the live policy.
+func (n *NetworkTool) shouldCacheBodyFor(rec *netdb.Record) bool {
+	n.mu.Lock()
+	policy := n.policy
+	n.mu.Unlock()
+	return policy.allows(rec)
+}
+
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {
 	result, err := sendDebugger(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
 	if err != nil {
@@ -639,6 +704,9 @@ func recordSummary(r *netdb.Record) map[string]any {
 	}
 	if r.StartedMS > 0 {
 		row["started_ms"] = r.StartedMS
+	}
+	if r.Intercepted {
+		row["intercepted"] = true
 	}
 	return row
 }

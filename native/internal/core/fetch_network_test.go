@@ -247,11 +247,15 @@ func TestParsePattern(t *testing.T) {
 		op     string
 	}{
 		{"login", 1, "and"},
+		{"token && user", 2, "and"},
 		{"token AND user", 2, "and"},
+		{"a || b", 2, "or"},
 		{"a OR b", 2, "or"},
-		{"a AND b OR c", 2, "or"},
-		{"(a AND b)", 2, "and"},
+		{"a && b || c", 2, "or"},
+		{"(a && b)", 2, "and"},
 		{"sand", 1, "and"},
+		{"!error", 1, "and"},
+		{"!a && b", 2, "and"},
 	}
 	for _, c := range cases {
 		terms, op, err := netdb.ParsePattern(c.in)
@@ -284,17 +288,17 @@ func TestNetDBSearchAndOr(t *testing.T) {
 	ctx := context.Background()
 
 	// AND requires both terms.
-	andHits, err := store.Search(ctx, "", "wxA", "api AND login", "url", false, 10)
+	andHits, err := store.Search(ctx, "", "wxA", "api && login", "url", false, 10)
 	if err != nil || len(andHits) != 1 || andHits[0].RequestID != "1" {
 		t.Fatalf("AND search wrong: %v %v", andHits, err)
 	}
 	// OR accepts either term.
-	orHits, err := store.Search(ctx, "", "wxA", "login OR token", "url", false, 10)
+	orHits, err := store.Search(ctx, "", "wxA", "login || token", "url", false, 10)
 	if err != nil || len(orHits) != 2 {
 		t.Fatalf("OR search wrong: %v %v", orHits, err)
 	}
 	// Regex AND.
-	reHits, err := store.Search(ctx, "", "wxA", `api AND (login|token)`, "url", true, 10)
+	reHits, err := store.Search(ctx, "", "wxA", `api && (login|token)`, "url", true, 10)
 	if err != nil || len(reHits) != 2 {
 		t.Fatalf("regex AND wrong: %v %v", reHits, err)
 	}

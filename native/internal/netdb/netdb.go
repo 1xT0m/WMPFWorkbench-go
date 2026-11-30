@@ -59,6 +59,9 @@ type Record struct {
 	// Redirect chain index: 0 for the first request of a requestId, 1+ after a
 	// 3xx redirect reuses the same id.
 	RedirectIndex int `json:"-"`
+
+	// Intercepted marks a request that the fetch tool paused and possibly rewrote.
+	Intercepted bool `json:"intercepted,omitempty"`
 }
 
 const schemaSQL = `
@@ -91,7 +94,8 @@ CREATE TABLE IF NOT EXISTS requests (
   body_size        INTEGER,
   body_truncated   INTEGER DEFAULT 0,
   body_file        TEXT,
-  redirect_index   INTEGER DEFAULT 0
+  redirect_index   INTEGER DEFAULT 0,
+  intercepted      INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_req_started ON requests(session_id, started_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_req_appid_started ON requests(appid, started_ms DESC);
@@ -150,6 +154,7 @@ func Open(path string) (*Store, error) {
 		"ALTER TABLE requests ADD COLUMN body_truncated INTEGER DEFAULT 0",
 		"ALTER TABLE requests ADD COLUMN body_file TEXT",
 		"ALTER TABLE requests ADD COLUMN redirect_index INTEGER DEFAULT 0",
+		"ALTER TABLE requests ADD COLUMN intercepted INTEGER DEFAULT 0",
 	} {
 		_, _ = write.ExecContext(ctx, ddl)
 	}
@@ -323,8 +328,8 @@ func (s *Store) flush(pending map[string]*Record) {
 		mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
 		post_data, request_headers, response_headers, body,
 		req_body, req_kind, req_size, req_truncated, req_file,
-		body_kind, body_size, body_truncated, body_file, redirect_index
-	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		body_kind, body_size, body_truncated, body_file, redirect_index, intercepted
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(request_id) DO UPDATE SET
 		appid=excluded.appid,
 		url=excluded.url, method=excluded.method, resource_type=excluded.resource_type,
@@ -337,7 +342,7 @@ func (s *Store) flush(pending map[string]*Record) {
 		req_size=excluded.req_size, req_truncated=excluded.req_truncated, req_file=excluded.req_file,
 		body_kind=excluded.body_kind, body_size=excluded.body_size,
 		body_truncated=excluded.body_truncated, body_file=excluded.body_file,
-		redirect_index=excluded.redirect_index`)
+		redirect_index=excluded.redirect_index, intercepted=excluded.intercepted`)
 	if err != nil {
 		_ = tx.Rollback()
 		s.dropped.Add(uint64(len(pending)))
@@ -352,7 +357,7 @@ func (s *Store) flush(pending map[string]*Record) {
 			r.MimeType, r.StartedMS, r.FinishedMS, r.DurationMS, r.Bytes, boolInt(r.Failed),
 			r.ErrorText, r.PostData, r.RequestHeaders, r.ResponseHeaders, respBlob,
 			reqBlob, r.ReqKind, reqSize, boolInt(reqTrunc), reqFile,
-			r.BodyKind, respSize, boolInt(respTrunc), respFile, r.RedirectIndex,
+			r.BodyKind, respSize, boolInt(respTrunc), respFile, r.RedirectIndex, boolInt(r.Intercepted),
 		); err != nil {
 			continue
 		}
@@ -454,18 +459,22 @@ func (s *Store) Close() error {
 
 // Query describes a list request.
 type Query struct {
-	SessionID   string
-	AppID       string
-	URLRegex    string
-	URLContains string
-	Method      string
-	Type        string
-	StatusMin   int
-	OnlyFailed  bool
-	SortBy      string
-	Desc        bool
-	Offset      int
-	Limit       int
+	SessionID      string
+	AppID          string
+	URLRegex       string
+	URLContains    string
+	Method         string
+	Type           string
+	StatusMin      int
+	OnlyFailed     bool
+	SinceMS        int64
+	UntilMS        int64
+	HeaderContains string
+	Intercepted    bool
+	SortBy         string
+	Desc           bool
+	Offset         int
+	Limit          int
 }
 
 // List returns a page of records plus the total matching count.
@@ -498,6 +507,23 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 	}
 	if q.OnlyFailed {
 		where = append(where, "failed = 1")
+	}
+	if q.SinceMS > 0 {
+		where = append(where, "started_ms >= ?")
+		args = append(args, q.SinceMS)
+	}
+	if q.UntilMS > 0 {
+		where = append(where, "started_ms <= ?")
+		args = append(args, q.UntilMS)
+	}
+	if q.HeaderContains != "" {
+		// Header names and values live in the JSON column; LIKE narrows the
+		// set and the exact header match happens in Go afterwards.
+		where = append(where, "request_headers LIKE ?")
+		args = append(args, "%"+q.HeaderContains+"%")
+	}
+	if q.Intercepted {
+		where = append(where, "intercepted = 1")
 	}
 	clause := strings.Join(where, " AND ")
 
@@ -557,25 +583,26 @@ const columns = `request_id, session_id, appid, url, method, resource_type, stat
 	mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
 	post_data, request_headers, response_headers, body,
 	req_body, req_kind, req_size, req_truncated, req_file,
-	body_kind, body_size, body_truncated, body_file, redirect_index`
+	body_kind, body_size, body_truncated, body_file, redirect_index, intercepted`
 
 func scanRecords(rows *sql.Rows) ([]Record, error) {
 	out := []Record{}
 	for rows.Next() {
 		var r Record
-		var failed, reqTrunc, bodyTrunc int
+		var failed, reqTrunc, bodyTrunc, intercepted int
 		var body, reqBody []byte
 		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 			&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 			&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
 			&r.ResponseHeaders, &body,
 			&reqBody, &r.ReqKind, &r.ReqSize, &reqTrunc, &r.ReqFile,
-			&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex); err != nil {
+			&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex, &intercepted); err != nil {
 			return nil, err
 		}
 		r.Failed = failed != 0
 		r.ReqTruncated = reqTrunc != 0
 		r.BodyTruncated = bodyTrunc != 0
+		r.Intercepted = intercepted != 0
 		r.Body = body
 		r.ReqBody = reqBody
 		out = append(out, r)
@@ -587,19 +614,20 @@ func scanRecords(rows *sql.Rows) ([]Record, error) {
 func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 	row := s.read.QueryRowContext(ctx, "SELECT "+columns+" FROM requests WHERE request_id = ?", id)
 	var r Record
-	var failed, reqTrunc, bodyTrunc int
+	var failed, reqTrunc, bodyTrunc, intercepted int
 	var body, reqBody []byte
 	if err := row.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 		&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 		&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
 		&r.ResponseHeaders, &body,
 		&reqBody, &r.ReqKind, &r.ReqSize, &reqTrunc, &r.ReqFile,
-		&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex); err != nil {
+		&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex, &intercepted); err != nil {
 		return nil, err
 	}
 	r.Failed = failed != 0
 	r.ReqTruncated = reqTrunc != 0
 	r.BodyTruncated = bodyTrunc != 0
+	r.Intercepted = intercepted != 0
 	// Resolve externalised payloads transparently.
 	r.Body = s.readBody(body, r.BodyFile)
 	r.ReqBody = s.readBody(reqBody, r.ReqFile)
@@ -644,19 +672,28 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 	if !useRegex {
 		conds := make([]string, 0, len(terms))
 		for _, term := range terms {
-			like := "%" + term + "%"
+			like := "%" + term.Text + "%"
+			op := "LIKE"
+			if term.Negate {
+				op = "NOT LIKE"
+			}
 			switch scope {
 			case "request":
-				conds = append(conds, "post_data LIKE ?")
+				conds = append(conds, "post_data "+op+" ?")
 				args = append(args, like)
 			case "response":
-				conds = append(conds, "CAST(body AS TEXT) LIKE ?")
+				conds = append(conds, "CAST(body AS TEXT) "+op+" ?")
 				args = append(args, like)
 			case "all":
-				conds = append(conds, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+				// Negation must cover the whole side: "none of url/body contain x".
+				if term.Negate {
+					conds = append(conds, "NOT (url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+				} else {
+					conds = append(conds, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+				}
 				args = append(args, like, like, like)
 			default: // url
-				conds = append(conds, "url LIKE ?")
+				conds = append(conds, "url "+op+" ?")
 				args = append(args, like)
 			}
 		}
@@ -687,7 +724,7 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 	}
 	compiled := make([]*regexp.Regexp, 0, len(terms))
 	for _, term := range terms {
-		re, err := regexp.Compile(term)
+		re, err := regexp.Compile(term.Text)
 		if err != nil {
 			return nil, err
 		}
@@ -705,15 +742,20 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		if err := rows.Scan(&id, &text); err != nil {
 			continue
 		}
-		// AND: every term must match; OR: any term matches.
+		// AND: every term must match; OR: any term matches. Negated terms
+		// invert their own match and combine the same way.
 		matched := op != "or"
-		for _, re := range compiled {
-			if re.MatchString(text) {
-				if op == "or" {
+		for i, re := range compiled {
+			hit := re.MatchString(text)
+			if terms[i].Negate {
+				hit = !hit
+			}
+			if op == "or" {
+				if hit {
 					matched = true
 					break
 				}
-			} else if op != "or" {
+			} else if !hit {
 				matched = false
 				break
 			}
@@ -745,65 +787,100 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 
 // summaryColumns excludes the body so list/search never copy large blobs.
 const summaryColumns = `request_id, session_id, appid, url, method, resource_type, status,
-	status_text, mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text`
+	status_text, mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text, intercepted`
 
 func scanSummary(rows *sql.Rows) ([]Record, error) {
 	out := []Record{}
 	for rows.Next() {
 		var r Record
-		var failed int
+		var failed, intercepted int
 		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method,
 			&r.ResourceType, &r.Status, &r.StatusText, &r.MimeType, &r.StartedMS,
-			&r.FinishedMS, &r.DurationMS, &r.Bytes, &failed, &r.ErrorText); err != nil {
+			&r.FinishedMS, &r.DurationMS, &r.Bytes, &failed, &r.ErrorText, &intercepted); err != nil {
 			return nil, err
 		}
 		r.Failed = failed != 0
+		r.Intercepted = intercepted != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-// ParsePattern splits a search string into terms joined by AND or OR.
-// Only uppercase operators are recognised so ordinary lowercase text such as
-// "sand" is not split. Mixed expressions use AND groups joined by OR:
-// "a AND b OR c" becomes ["(a AND b)", "c"] with op "or".
-func ParsePattern(pattern string) (terms []string, op string, err error) {
+// Term is one search word, optionally negated.
+type Term struct {
+	Text   string
+	Negate bool
+}
+
+const (
+	maxTerms    = 10
+	maxTermSize = 256
+)
+
+// ParsePattern splits a search string into terms joined by && or ||.
+// "a && b" requires both, "a || b" requires either, "!a" / "NOT a" excludes.
+// Uppercase AND/OR are accepted as aliases. Lowercase words are never split,
+// so searching "sand" stays one term. Mixed expressions are OR groups of AND:
+// "a && b || c" becomes ["a","b"] with op "or".
+func ParsePattern(pattern string) ([]Term, string, error) {
 	trimmed := strings.TrimSpace(pattern)
 	if trimmed == "" {
 		return nil, "", errors.New("pattern 不能为空")
 	}
+	if len(trimmed) > 2048 {
+		return nil, "", errors.New("pattern 过长（上限 2048 字符）")
+	}
 	trimmed = strings.TrimSpace(strings.Trim(trimmed, "()"))
 
-	// Mixed: split on OR first, keep AND groups intact.
-	if strings.Contains(trimmed, " OR ") {
-		groups := splitTopLevel(trimmed, " OR ")
-		out := make([]string, 0, len(groups))
-		for _, g := range groups {
-			g = strings.TrimSpace(strings.Trim(g, "()"))
-			if g == "" {
-				continue
-			}
-			out = append(out, g)
-		}
-		if len(out) > 1 {
-			return out, "or", nil
-		}
-		trimmed = out[0]
+	op := "and"
+	sep := ""
+	switch {
+	case strings.Contains(trimmed, " || "):
+		op, sep = "or", " || "
+	case strings.Contains(trimmed, " OR "):
+		op, sep = "or", " OR "
+	case strings.Contains(trimmed, " && "):
+		sep = " && "
+	case strings.Contains(trimmed, " AND "):
+		sep = " AND "
 	}
-	if strings.Contains(trimmed, " AND ") {
-		parts := splitTopLevel(trimmed, " AND ")
-		out := make([]string, 0, len(parts))
-		for _, p := range parts {
-			p = strings.TrimSpace(strings.Trim(p, "()"))
-			if p != "" {
-				out = append(out, p)
-			}
-		}
-		if len(out) > 1 {
-			return out, "and", nil
-		}
+
+	var parts []string
+	if sep != "" {
+		parts = splitTopLevel(trimmed, sep)
+	} else {
+		parts = []string{trimmed}
 	}
-	return []string{trimmed}, "and", nil
+
+	terms := make([]Term, 0, len(parts))
+	for _, raw := range parts {
+		text := strings.TrimSpace(strings.Trim(raw, "()"))
+		if text == "" {
+			continue
+		}
+		negate := false
+		if strings.HasPrefix(text, "!") {
+			negate = true
+			text = strings.TrimSpace(text[1:])
+		} else if strings.HasPrefix(text, "NOT ") {
+			negate = true
+			text = strings.TrimSpace(text[4:])
+		}
+		if text == "" {
+			continue
+		}
+		if len(text) > maxTermSize {
+			return nil, "", errors.New("搜索词过长（上限 256 字符）")
+		}
+		terms = append(terms, Term{Text: text, Negate: negate})
+	}
+	if len(terms) == 0 {
+		return nil, "", errors.New("pattern 没有有效搜索词")
+	}
+	if len(terms) > maxTerms {
+		return nil, "", errors.New("搜索词过多（上限 10 个）")
+	}
+	return terms, op, nil
 }
 
 // splitTopLevel splits on sep while ignoring separators inside quotes.
@@ -835,6 +912,27 @@ func splitTopLevel(text, sep string) []string {
 	}
 	out = append(out, cur.String())
 	return out
+}
+
+// MarkIntercepted flags a request as paused by the fetch tool. When the record
+// does not exist yet it inserts a minimal row so the interception is visible.
+func (s *Store) MarkIntercepted(ctx context.Context, rec *Record) error {
+	if rec == nil || rec.RequestID == "" {
+		return nil
+	}
+	res, err := s.write.ExecContext(ctx,
+		"UPDATE requests SET intercepted = 1 WHERE request_id = ?", rec.RequestID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	_, err = s.write.ExecContext(ctx,
+		`INSERT INTO requests(request_id, session_id, appid, url, method, started_ms, intercepted)
+		 VALUES(?,?,?,?,?,?,1)`,
+		rec.RequestID, rec.SessionID, rec.AppID, rec.URL, rec.Method, rec.StartedMS)
+	return err
 }
 
 // Delete removes one request by id.

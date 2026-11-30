@@ -543,7 +543,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 的完整生命周期，请求包与响应包对称存储（未响应时响应侧为空）。按 appid + session_id 分类，两者都可过滤。\nlist：分页列表（total/offset/limit/items），支持 url_regex/url_contains、method/status_min/type/only_failed，sort_by=time|size|status|duration|url、order=asc|desc，limit 1..1000；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 时返回响应包预览（文本给文本片段，二进制给 hex 头尾）；\nbody：读取某一侧内容。不传参数时给二进制 hex 头尾（前/后 128 字节，不足给全部）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4 等；传 offset+length 按字节读任意中间片段（二进制/文本通用）；传 lines=[起,止]+pretty 按行读文本（pretty 先格式化 JSON）；\nsearch：scope=url|request|response|all，pattern 支持 AND/OR，regex=true 时按正则；非正则在 SQLite 内完成，不把大 body 拷进内存；\ndelete：按 request_id 删单条；clear：按 appid（可选 session_id）批量删。\n存储策略：body ≤2MB 存库内 BLOB，>2MB 存 data/desktop/bodies/ 文件并记录路径；>8MB 截断并标记 truncated。请求体优先用 postDataEntries(base64) 还原二进制，取不到时退化为 postData 文本。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -555,11 +555,13 @@
             "list",
             "get",
             "body",
+            "diff",
             "search",
             "delete",
-            "clear"
+            "clear",
+            "config"
           ],
-          "description": "list 分页列表；get 单条详情；body 读取请求/响应包内容（支持字节范围与行范围）；search 搜索；delete 删单条；clear 按 appid/session 批量删"
+          "description": "list 分页；get 详情；body 读包内容；diff 对比两条；search 搜索；delete 删单条；clear 批量删；config 缓存策略"
         },
         "url_regex": {
           "type": "string",
@@ -640,7 +642,7 @@
         "pattern": {
           "type": "string",
           "title": "搜索内容",
-          "description": "search 用：关键词；支持大写 AND / OR 组合，如 \"login AND token\"、\"login OR token\"；regex=true 时每个词是正则"
+          "description": "search 用：支持 && 与 || 组合，! 或 NOT 取反，如 \"login && !error\"、\"a || b\"；regex=true 时每词是正则"
         },
         "regex": {
           "type": "boolean",
@@ -694,6 +696,54 @@
           "type": "boolean",
           "title": "格式化 JSON",
           "description": "body 用：按 pretty 输出再分行，便于压缩 JSON 的分段读取"
+        },
+        "since_ms": {
+          "title": "since_ms",
+          "type": "integer",
+          "description": "list 用：起始时间戳（毫秒），过滤更早的记录"
+        },
+        "until_ms": {
+          "title": "until_ms",
+          "type": "integer",
+          "description": "list 用：结束时间戳（毫秒）"
+        },
+        "header_contains": {
+          "title": "header_contains",
+          "type": "string",
+          "description": "list 用：请求头包含该文本，如 \"authorization\""
+        },
+        "intercepted": {
+          "title": "intercepted",
+          "type": "boolean",
+          "description": "list 用：只看被 fetch 拦截过的请求"
+        },
+        "request_id_a": {
+          "title": "request_id_a",
+          "type": "string",
+          "description": "diff 用：对比的第一条 request_id"
+        },
+        "request_id_b": {
+          "title": "request_id_b",
+          "type": "string",
+          "description": "diff 用：对比的第二条 request_id"
+        },
+        "cache_body": {
+          "title": "cache_body",
+          "type": "boolean",
+          "description": "config 用：是否自动缓存响应体，默认 true"
+        },
+        "cache_max_bytes": {
+          "title": "cache_max_bytes",
+          "type": "integer",
+          "description": "config 用：自动缓存的最大字节数，默认 8MB"
+        },
+        "cache_types": {
+          "title": "cache_types",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "config 用：只缓存这些 content-type 子串，空表示全部"
         }
       },
       "required": [

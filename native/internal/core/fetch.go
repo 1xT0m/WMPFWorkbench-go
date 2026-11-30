@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"wmpfworkbench/internal/cdp"
+	"wmpfworkbench/internal/netdb"
 )
 
 // FetchTool pauses matching requests through the CDP Fetch domain so an agent
@@ -240,6 +241,26 @@ func (f *FetchTool) list() map[string]any {
 		"auto_continue_ms": f.autoMS, "running": f.running}
 }
 
+// markIntercepted records the pause in the network table so list can show it.
+func (f *FetchTool) markIntercepted(svc *Service, id string) {
+	store := svc.networkStore()
+	if store == nil {
+		return
+	}
+	f.mu.Lock()
+	req, ok := f.pending[id]
+	f.mu.Unlock()
+	if !ok {
+		return
+	}
+	session, appid := svc.activeLaunch()
+	rec := &netdb.Record{RequestID: id, SessionID: session, AppID: appid,
+		URL: req.URL, Method: req.Method, StartedMS: req.PausedAt.UnixMilli(), Intercepted: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = store.MarkIntercepted(ctx, rec)
+}
+
 func (f *FetchTool) continueRequest(ctx context.Context, svc *Service, args map[string]any) (any, error) {
 	id := strings.TrimSpace(str(args, "request_id"))
 	if id == "" {
@@ -258,6 +279,7 @@ func (f *FetchTool) continueRequest(ctx context.Context, svc *Service, args map[
 	if _, err := sendDebugger(ctx, svc, "Fetch.continueRequest", params); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	f.markIntercepted(svc, id)
 	f.drop(id)
 	return map[string]any{"ok": true, "continued": id}, nil
 }
@@ -275,6 +297,7 @@ func (f *FetchTool) failRequest(ctx context.Context, svc *Service, args map[stri
 		map[string]any{"requestId": id, "errorReason": reason}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	f.markIntercepted(svc, id)
 	f.drop(id)
 	return map[string]any{"ok": true, "failed": id, "reason": reason}, nil
 }
@@ -304,6 +327,7 @@ func (f *FetchTool) fulfillRequest(ctx context.Context, svc *Service, args map[s
 	if _, err := sendDebugger(ctx, svc, "Fetch.fulfillRequest", params); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	f.markIntercepted(svc, id)
 	f.drop(id)
 	return map[string]any{"ok": true, "fulfilled": id, "status": code}, nil
 }
