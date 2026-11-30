@@ -179,7 +179,10 @@ func (m *Manager) reloadScripts(ctx context.Context, appid string) (any, error) 
 		if err != nil {
 			continue
 		}
-		source := "(function(){\n" + string(raw) + "\n})();"
+		// V8 shows injected scripts in DevTools Sources under the sourceURL
+		// name. Without it the script is anonymous and cannot be inspected by
+		// the human while the agent injects it.
+		source := "(function(){\n" + string(raw) + "\n})();\n//# sourceURL=" + script.Name + ".js"
 		id, err := m.AddScript(ctx, source)
 		if err != nil {
 			continue

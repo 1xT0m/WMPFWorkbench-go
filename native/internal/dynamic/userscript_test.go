@@ -59,6 +59,9 @@ func TestUserscriptLifecycle(t *testing.T) {
 	if len(fake.methods) == 0 || fake.methods[0] != "Page.addScriptToEvaluateOnNewDocument" {
 		t.Fatalf("persistent script not installed: %v", fake.methods)
 	}
+	if len(fake.sources) == 0 || !strings.Contains(fake.sources[0], "//# sourceURL=probe.js") {
+		t.Fatalf("injected script must carry a sourceURL for DevTools Sources: %v", fake.sources)
+	}
 	if _, err := m.UserscriptRemove(row.ID); err != nil {
 		t.Fatal(err)
 	}
