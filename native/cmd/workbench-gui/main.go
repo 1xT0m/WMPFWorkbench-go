@@ -915,10 +915,10 @@ func (b *Backend) stopDevtoolsFrontendLocked() {
 func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	queryEndpoint := cdpEndpointForQuery(endpoint)
 	frontendURL := func(port string) string {
-		// /browser makes DevTools connect at browser level, so its own target
-		// selector appears (multiple preload/webview targets can be attached).
-		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint +
-			"/browser&targetType=browser"
+		// Attach directly to the mini program page target so the Console runs
+		// in the page context (window available) and the Sources panel shows
+		// the program's scripts without an extra browser-level target picker.
+		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint
 	}
 	b.mu.Lock()
 	cmd, port, profile := b.devtoolsFrontend, b.devtoolsPort, b.devtoolsProfile
@@ -947,7 +947,7 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	}
 	portFile := filepath.Join(profile, "DevToolsActivePort")
 	cmd = exec.Command(browser, "--headless=new", "--disable-gpu", "--no-first-run",
-		"--no-default-browser-check", "--user-data-dir="+profile,
+		"--no-default-browser-check", "--user-data-dir="+profile, "--lang=zh-CN",
 		"--remote-debugging-port=0", "--remote-allow-origins=*", "about:blank")
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
