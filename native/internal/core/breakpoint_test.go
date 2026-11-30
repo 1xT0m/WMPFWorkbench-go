@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"wmpfworkbench/internal/cdp"
 )
 
 func TestBreakpointToolListAndUnknownAction(t *testing.T) {
@@ -65,18 +67,31 @@ func TestParseCallFrames(t *testing.T) {
 	}
 }
 
-func TestInspectPrefersLocalScope(t *testing.T) {
-	tool := newBreakpointTool()
-	// script scope first (only __filename), local scope second (real vars).
-	tool.lastFrames = []any{map[string]any{
+func TestInspectScopeSelection(t *testing.T) {
+	frame := map[string]any{
 		"scopes": []any{
 			map[string]any{"type": "script", "object_id": "o-script"},
 			map[string]any{"type": "local", "object_id": "o-local"},
 			map[string]any{"type": "global", "object_id": "o-global"},
 		},
+	}
+	if got := pickScope(frame); got != "o-local" {
+		t.Fatalf("pickScope=%q, want o-local", got)
+	}
+	closure := map[string]any{"scopes": []any{
+		map[string]any{"type": "script", "object_id": "o-script"},
+		map[string]any{"type": "closure", "object_id": "o-closure"},
 	}}
-	// No CDP connection: it should fail on connection, proving object_id was
-	// resolved to the local scope rather than the script scope.
+	if got := pickScope(closure); got != "o-closure" {
+		t.Fatalf("pickScope=%q, want o-closure", got)
+	}
+	if got := pickScope(map[string]any{}); got != "" {
+		t.Fatalf("empty frame should return empty, got %q", got)
+	}
+}
+
+func TestInspectWithoutFramesExplainsPrecondition(t *testing.T) {
+	tool := newBreakpointTool()
 	s := &Service{breakpoints: tool}
 	out, err := s.Call(context.Background(), "cdp.breakpoint", map[string]any{"action": "inspect"})
 	if err != nil {
@@ -84,10 +99,57 @@ func TestInspectPrefersLocalScope(t *testing.T) {
 	}
 	m := out.(map[string]any)
 	if m["ok"] != false {
-		t.Fatalf("expected connection error, got %#v", m)
+		t.Fatalf("expected failure, got %#v", m)
 	}
-	if msg, _ := m["error"].(string); strings.Contains(msg, "object_id 必填") {
-		t.Fatal("local scope object_id should have been selected")
+	if msg, _ := m["error"].(string); !strings.Contains(msg, "CDP 未连接") {
+		t.Fatalf("error should be about connection first: %q", msg)
+	}
+}
+
+func TestURLPatternStripsJSSuffix(t *testing.T) {
+	if got := urlPattern("foo"); got != `foo\.js` {
+		t.Fatalf("urlPattern(foo)=%q", got)
+	}
+	if got := urlPattern("foo.js"); got != `foo\.js` {
+		t.Fatalf("urlPattern(foo.js)=%q", got)
+	}
+	if got := urlPattern("a.b"); got != `a\.b\.js` {
+		t.Fatalf("urlPattern(a.b)=%q", got)
+	}
+}
+
+func TestRemoveRequiresID(t *testing.T) {
+	tool := newBreakpointTool()
+	s := &Service{breakpoints: tool}
+	out, err := s.Call(context.Background(), "cdp.breakpoint", map[string]any{"action": "remove"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := out.(map[string]any); m["ok"] != false {
+		t.Fatalf("remove without id should fail: %#v", m)
+	}
+}
+
+func TestStateResetsOnConnectionChange(t *testing.T) {
+	tool := newBreakpointTool()
+	a, b := &cdp.Session{}, &cdp.Session{}
+	tool.state(a)
+	tool.savePause(a, "c-1", []any{map[string]any{"function": "f"}})
+	if _, paused, frames := tool.state(a); !paused || len(frames) != 1 {
+		t.Fatal("state not saved for connection a")
+	}
+	// Switching connection must reset cursor/pause/breakpoints.
+	tool.mu.Lock()
+	tool.breakpoints["bp-1"] = map[string]any{"id": "bp-1"}
+	tool.mu.Unlock()
+	cursor, paused, frames := tool.state(b)
+	if cursor != "" || paused || len(frames) != 0 {
+		t.Fatalf("state not reset: cursor=%q paused=%v frames=%v", cursor, paused, frames)
+	}
+	tool.mu.Lock()
+	defer tool.mu.Unlock()
+	if len(tool.breakpoints) != 0 {
+		t.Fatal("breakpoints of the old connection were kept")
 	}
 }
 
@@ -95,10 +157,13 @@ func TestBreakpointHelpers(t *testing.T) {
 	if got := friendlyBreakpointError(errTest("Debugger.setBreakpoint: Could not resolve breakpoint"), 100); !strings.Contains(got, "100") {
 		t.Fatalf("friendly error lost column: %q", got)
 	}
+	if got := friendlyBreakpointError(errTest("Invalid scriptId"), 0); !strings.Contains(got, "script_id") {
+		t.Fatalf("invalid scriptId not mapped: %q", got)
+	}
 	if intValue(float64(7)) != 7 || intValue(3) != 3 {
 		t.Fatal("intValue failed")
 	}
-	opts := readOpts(&Service{}, map[string]any{
+	opts := readOpts(map[string]any{
 		"method_filter": []any{"Debugger.paused"}, "limit": 3, "wait_ms": 1200, "since": "c-1",
 	}, 0)
 	if len(opts.Methods) != 1 || opts.Methods[0] != "Debugger.paused" || opts.WaitMS != 1200 || opts.Since != "c-1" {

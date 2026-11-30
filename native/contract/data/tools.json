@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp.breakpoint",
-    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL）；set_by_script 按 scriptId+行列下断点；hit 等待命中并返回结构化 callFrames/scopes；step 步进(over/into/out)自动读新位置；inspect 读作用域变量；resume 恢复；list 列出本工具下的断点。\n典型流程：set_by_name(source=<脚本源码>) → hit → inspect → step → resume。注意：断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板；但暂停是共享的，人在 DevTools 里会同步看到暂停和调用栈。",
+    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，传 source 会先下断点再异步执行）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（若已暂停则直接返回已有栈帧，不会空等）；step 步进(over/into/out)；inspect 读作用域变量(可指定 frame)；resume 恢复；remove 删除断点；list 列出当前连接的断点。\n典型流程：set_by_name(source=脚本源码) → hit → inspect → step → resume。命中判定看 hit 的 hit_breakpoints 非空（本引擎 reason 可能为 \"other\"）；断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -349,6 +349,7 @@
             "step",
             "inspect",
             "resume",
+            "remove",
             "list"
           ],
           "description": "操作类型"
@@ -397,6 +398,16 @@
           "type": "integer",
           "title": "等待毫秒",
           "description": "hit 等待命中时长，默认 2000，范围 0..3000"
+        },
+        "breakpoint_id": {
+          "type": "string",
+          "title": "断点 ID",
+          "description": "remove 用：set_* 返回的 breakpoint_id，或 list 中的 id"
+        },
+        "frame": {
+          "type": "integer",
+          "title": "栈帧序号",
+          "description": "inspect 用：call_frames 的下标，默认 0（最内层帧）"
         }
       },
       "required": [

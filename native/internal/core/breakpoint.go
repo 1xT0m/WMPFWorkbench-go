@@ -8,20 +8,25 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"wmpfworkbench/internal/cdp"
 )
 
 // BreakpointTool wraps the CDP Debugger domain into a small, discoverable
-// tool: set position breakpoints, wait for hits, step, inspect scopes and
-// resume. All commands are plain CDP (verified against the WMPF bridge); the
-// value here is state management and safe defaults, not new protocol features.
+// tool. All commands are plain CDP; the value here is per-connection state,
+// safe ordering and friendly errors, not new protocol features.
+//
+// State is keyed by the active *cdp.Session: a bridge reconnect produces a new
+// session and resets cursor/pause state, because CDP event cursors are bound to
+// one connection and breakpoints belong to the connection that created them.
 type BreakpointTool struct {
 	mu          sync.Mutex
+	connKey     string
+	cursor      string
+	paused      bool
+	lastFrames  []any
 	breakpoints map[string]map[string]any // breakpointId -> info
-	cursor      string                    // last event cursor used by hit/step
-	paused      bool                      // best-effort mirror of runtime pause state
-	lastFrames  []any                     // structured call frames from the last pause
 }
 
 func newBreakpointTool() *BreakpointTool {
@@ -29,6 +34,53 @@ func newBreakpointTool() *BreakpointTool {
 }
 
 var sourceURLSafe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// state returns the state for the given connection, resetting it when the
+// connection changed (reconnect or session switch). Callers must not call it
+// while holding t.mu.
+func (t *BreakpointTool) state(conn *cdp.Session) (cursor string, paused bool, frames []any) {
+	key := ""
+	if conn != nil {
+		key = fmt.Sprintf("%p", conn)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.connKey != key {
+		t.connKey = key
+		t.cursor, t.paused, t.lastFrames = "", false, nil
+		// Breakpoints belong to the connection that created them.
+		t.breakpoints = map[string]map[string]any{}
+	}
+	return t.cursor, t.paused, t.lastFrames
+}
+
+func (t *BreakpointTool) saveCursor(conn *cdp.Session, cursor string) {
+	t.state(conn)
+	if cursor != "" {
+		t.mu.Lock()
+		t.cursor = cursor
+		t.mu.Unlock()
+	}
+}
+
+func (t *BreakpointTool) savePause(conn *cdp.Session, cursor string, frames []any) {
+	t.state(conn)
+	t.mu.Lock()
+	t.cursor = cursor
+	if len(frames) > 0 {
+		t.paused = true
+		t.lastFrames = frames
+	}
+	t.mu.Unlock()
+}
+
+func (t *BreakpointTool) clearPause(conn *cdp.Session) {
+	t.state(conn)
+	t.mu.Lock()
+	t.paused = false
+	t.lastFrames = nil
+	t.mu.Unlock()
+}
 
 func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string]any) (any, error) {
 	action := strings.TrimSpace(str(args, "action"))
@@ -48,16 +100,17 @@ func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string
 		return t.inspect(ctx, svc, args)
 	case "resume":
 		return t.resume(ctx, svc)
+	case "remove":
+		return t.remove(ctx, svc, args)
 	case "list":
-		return t.list(), nil
+		return t.list(svc), nil
 	default:
 		return map[string]any{"ok": false, "error": "未知 action: " + action}, nil
 	}
 }
 
-// sendDebugger sends a CDP command through the active session and returns
-// the parsed "result" object. Callers keep errors as structured data instead
-// of leaking raw CDP strings.
+// sendDebugger sends a CDP command through the active session and returns the
+// command's `result` object. Session.Send already unwraps the envelope.
 func sendDebugger(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
 	conn := svc.current()
 	if conn == nil {
@@ -69,8 +122,6 @@ func sendDebugger(ctx context.Context, svc *Service, method string, params map[s
 			rawParams = string(b)
 		}
 	}
-	// Session.Send already unwraps the protocol envelope and returns the
-	// command's `result` object, so parse it directly.
 	raw, err := conn.Send(ctx, method, json.RawMessage(rawParams), "")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
@@ -82,6 +133,13 @@ func sendDebugger(ctx context.Context, svc *Service, method string, params map[s
 		}
 	}
 	return result, nil
+}
+
+// urlPattern builds a regex matching "<name>.js" literally. A trailing ".js"
+// in name is stripped so "foo.js" does not become "foo\.js\.js".
+func urlPattern(name string) string {
+	name = strings.TrimSuffix(name, ".js")
+	return regexp.QuoteMeta(name) + `\.js`
 }
 
 func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[string]any) (any, error) {
@@ -99,56 +157,57 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if line < 0 || column < 0 {
 		return map[string]any{"ok": false, "error": "line/column 必须 ≥ 0"}, nil
 	}
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接，先调用 cdp_connect"}, nil
+	}
+	// Reset stale per-connection state before touching this connection.
+	t.state(conn)
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	// Install the breakpoint BEFORE running the source, otherwise the script
-	// has already finished and the breakpoint can never be hit.
-	// QuoteMeta turns "." into "\." so the regex matches the literal file name.
-	// Using "\\.js" (two backslashes) would match a backslash then any char and
-	// never resolve against "name.js".
-	pattern := regexp.QuoteMeta(name) + `\.js`
+	// Capture the cursor BEFORE running any source: a pause that happens during
+	// execution must still be visible to a later hit().
+	cursor := ""
+	if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
+		cursor = page.NextCursor
+		t.saveCursor(conn, cursor)
+	}
+	// Install the breakpoint before running the source; otherwise the script has
+	// already finished and the breakpoint can never be hit.
 	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpointByUrl", map[string]any{
-		"urlRegex": pattern, "lineNumber": line, "columnNumber": column,
+		"urlRegex": urlPattern(name), "lineNumber": line, "columnNumber": column,
 	})
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
-	// Execute the source with a sourceURL so the pending breakpoint resolves
-	// and the run pauses. A paused runtime makes Runtime.evaluate block until
-	// resume, so do it asynchronously.
-	if source := strings.TrimSpace(str(args, "source")); source != "" {
-		conn := svc.current()
-		if conn == nil {
-			return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
-		}
-		expr := source + "\n//# sourceURL=" + name + ".js"
-		go func() {
-			defer func() { _ = recover() }()
-			params, _ := json.Marshal(map[string]any{"expression": expr, "returnByValue": true,
-				"awaitPromise": false})
-			_, _ = conn.Send(context.Background(), "Runtime.evaluate", json.RawMessage(params), "")
-		}()
-	}
 	id, _ := result["breakpointId"].(string)
-	// Remember the cursor before the trigger so hit() will not miss the pause
-	// that the source execution is about to produce.
-	cursor := ""
-	if conn := svc.current(); conn != nil {
-		if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
-			cursor = page.NextCursor
-		}
+	if id == "" {
+		return map[string]any{"ok": false, "error": "断点未创建：运行时未返回 breakpointId"}, nil
 	}
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "name", "name": name,
 		"line": line, "column": column, "locations": result["locations"]}
-	if cursor != "" {
-		t.cursor = cursor
-	}
 	t.mu.Unlock()
+	// Execute the source asynchronously: a paused runtime makes Runtime.evaluate
+	// block until resume, so this call would otherwise hang the tool.
+	launched := false
+	if source := strings.TrimSpace(str(args, "source")); source != "" {
+		expr := source + "\n//# sourceURL=" + strings.TrimSuffix(name, ".js") + ".js"
+		go func() {
+			defer func() { _ = recover() }()
+			runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			params, _ := json.Marshal(map[string]any{"expression": expr, "returnByValue": true,
+				"awaitPromise": false})
+			_, _ = conn.Send(runCtx, "Runtime.evaluate", json.RawMessage(params), "")
+		}()
+		launched = true
+	}
 	return map[string]any{"ok": true, "breakpoint_id": id, "name": name,
 		"line": line, "column": column, "locations": result["locations"],
-		"hint": "执行带 //# sourceURL=<name>.js 的脚本即可命中；随后用 action=hit 读取调用栈"}, nil
+		"source_launched": launched,
+		"hint": "脚本已异步执行；用 action=hit 读取命中栈帧。locations 为空表示同名脚本尚未解析，属正常"}, nil
 }
 
 func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[string]any) (any, error) {
@@ -166,8 +225,17 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	if line < 0 || column < 0 {
 		return map[string]any{"ok": false, "error": "line/column 必须 ≥ 0"}, nil
 	}
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接，先调用 cdp_connect"}, nil
+	}
+	t.state(conn)
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	// Record the cursor so a pause produced by the target script is readable.
+	if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
+		t.saveCursor(conn, page.NextCursor)
 	}
 	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpoint", map[string]any{
 		"location": map[string]any{"scriptId": scriptID, "lineNumber": line, "columnNumber": column},
@@ -176,6 +244,9 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
 	id, _ := result["breakpointId"].(string)
+	if id == "" {
+		return map[string]any{"ok": false, "error": "断点未创建：运行时未返回 breakpointId"}, nil
+	}
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "script", "script_id": scriptID,
 		"line": line, "column": column, "actual_location": result["actualLocation"]}
@@ -184,22 +255,24 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 		"line": line, "column": column, "actual_location": result["actualLocation"]}, nil
 }
 
-// hit waits for the next Debugger.paused and returns structured call frames.
+// hit returns the current pause. If the runtime is already paused it returns
+// the existing frames instead of waiting for an event that will never come.
 func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]any) (any, error) {
 	conn := svc.current()
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
+	cursor, paused, frames := t.state(conn)
+	if paused && len(frames) > 0 {
+		return map[string]any{"ok": true, "hit": true, "already_paused": true,
+			"reason": "still_paused", "call_frames": frames,
+			"hint": "运行时仍处于暂停状态；用 action=step 步进或 action=resume 恢复"}, nil
+	}
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	// Prefer the cursor recorded by set_by_name (taken before the trigger), so
-	// a pause that already happened is still readable. Otherwise start now.
-	t.mu.Lock()
-	cursor := t.cursor
-	t.mu.Unlock()
 	if cursor == "" {
-		page, err := conn.Buffer.Read(ctx, readOpts(svc, args, 0))
+		page, err := conn.Buffer.Read(ctx, readOpts(args, 0))
 		if err != nil {
 			return map[string]any{"ok": false, "error": "读取游标失败: " + err.Error()}, nil
 		}
@@ -212,31 +285,49 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	if waitMS < 0 || waitMS > 3000 {
 		waitMS = 2000
 	}
-	page, err := conn.Buffer.Read(ctx, readOpts(svc, map[string]any{
+	page, err := conn.Buffer.Read(ctx, readOpts(map[string]any{
 		"method_filter": []any{"Debugger.paused"}, "wait_ms": waitMS, "limit": 3,
 		"since": cursor,
 	}, waitMS))
 	if err != nil {
+		if errors.Is(err, cdp.ErrCursor) {
+			// The cursor belonged to a previous connection; restart from now.
+			if page, rerr := conn.Buffer.Read(ctx, readOpts(map[string]any{"limit": 1, "since": "now"}, 0)); rerr == nil {
+				return map[string]any{"ok": false, "error": "断点游标已失效（连接已重连），已重置；请重新 set 后 hit",
+					"cursor": page.NextCursor}, nil
+			}
+		}
 		return map[string]any{"ok": false, "error": "等待断点失败: " + err.Error()}, nil
 	}
 	events := page.Events
 	if len(events) == 0 {
-		return map[string]any{"ok": false, "error": "等待超时，未命中断点", "cursor": cursor}, nil
+		return map[string]any{"ok": false, "error": "等待超时，未命中断点（确认脚本已执行；若已暂停请用 action=resume）",
+			"cursor": cursor}, nil
 	}
 	params, _ := events[len(events)-1]["params"].(map[string]any)
-	frames := parseCallFrames(params["callFrames"])
-	t.mu.Lock()
-	t.cursor = page.NextCursor
-	t.paused = true
-	t.lastFrames = frames
-	t.mu.Unlock()
+	parsed := parseCallFrames(params["callFrames"])
+	if len(parsed) == 0 {
+		return map[string]any{"ok": false,
+			"error": "收到 paused 事件但调用栈为空，可能因事件体积超过 40KB 被截断；可减少 scope 深度或重试",
+			"cursor": page.NextCursor}, nil
+	}
+	t.savePause(conn, page.NextCursor, parsed)
 	return map[string]any{"ok": true, "hit": true, "reason": params["reason"],
-		"hit_breakpoints": params["hitBreakpoints"], "call_frames": frames,
+		"hit_breakpoints": params["hitBreakpoints"], "call_frames": parsed,
 		"cursor": page.NextCursor,
 		"hint": "用 action=step 步进，action=inspect 读变量，action=resume 恢复"}, nil
 }
 
 func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+	}
+	cursor, paused, _ := t.state(conn)
+	if !paused {
+		return map[string]any{"ok": false,
+			"error": "运行时未暂停，无法步进；先用 action=hit 命中断点"}, nil
+	}
 	direction := strings.TrimSpace(str(args, "direction"))
 	if direction == "" {
 		direction = "over"
@@ -255,85 +346,61 @@ func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string
 	if _, err := sendDebugger(ctx, svc, method, nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	conn := svc.current()
-	if conn != nil {
-		t.mu.Lock()
-		cursor := t.cursor
-		t.paused = false
-		t.mu.Unlock()
-		page, err := conn.Buffer.Read(ctx, readOpts(svc, map[string]any{
-			"method_filter": []any{"Debugger.paused", "Debugger.resumed"},
-			"wait_ms": 1500, "limit": 4, "since": cursor,
-		}, 1500))
-		if err == nil && len(page.Events) > 0 {
-			frames, reason, resumed := []any{}, "", false
-			for _, ev := range page.Events {
-				if ev["method"] == "Debugger.resumed" {
-					resumed = true
-					continue
-				}
-				if ev["method"] == "Debugger.paused" {
-					if p, ok := ev["params"].(map[string]any); ok {
-						frames = parseCallFrames(p["callFrames"])
-						reason, _ = p["reason"].(string)
-					}
-				}
+	page, err := conn.Buffer.Read(ctx, readOpts(map[string]any{
+		"method_filter": []any{"Debugger.paused", "Debugger.resumed"},
+		"wait_ms": 1500, "limit": 4, "since": cursor,
+	}, 1500))
+	if err != nil || len(page.Events) == 0 {
+		// The step was accepted but no new pause was observed (script ended).
+		t.clearPause(conn)
+		return map[string]any{"ok": true, "direction": direction, "resumed": true, "paused": false,
+			"hint": "未观察到新暂停位置，可能已执行完；用 action=hit 再确认"}, nil
+	}
+	frames, reason, resumed := []any{}, "", false
+	for _, ev := range page.Events {
+		if ev["method"] == "Debugger.resumed" {
+			resumed = true
+			continue
+		}
+		if ev["method"] == "Debugger.paused" {
+			if p, ok := ev["params"].(map[string]any); ok {
+				frames = parseCallFrames(p["callFrames"])
+				reason, _ = p["reason"].(string)
 			}
-			t.mu.Lock()
-			t.cursor = page.NextCursor
-			if len(frames) > 0 {
-				t.paused = true
-				t.lastFrames = frames
-			}
-			t.mu.Unlock()
-			return map[string]any{"ok": true, "direction": direction, "resumed": resumed,
-				"paused": len(frames) > 0, "reason": reason, "call_frames": frames,
-				"cursor": page.NextCursor}, nil
 		}
 	}
-	return map[string]any{"ok": true, "direction": direction, "paused": false,
-		"hint": "步进命令已发出；用 action=hit 读取新位置"}, nil
+	if len(frames) > 0 {
+		t.savePause(conn, page.NextCursor, frames)
+		return map[string]any{"ok": true, "direction": direction, "resumed": resumed,
+			"paused": true, "reason": reason, "call_frames": frames,
+			"cursor": page.NextCursor}, nil
+	}
+	t.clearPause(conn)
+	return map[string]any{"ok": true, "direction": direction, "resumed": resumed, "paused": false,
+		"hint": "步进后未停在新的调用帧（可能已执行完）"}, nil
 }
 
 func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+	}
+	_, _, frames := t.state(conn)
 	objectID := strings.TrimSpace(str(args, "object_id"))
+	frameIndex := 0
+	if v, ok := args["frame"]; ok {
+		frameIndex = intValue(v)
+	}
 	if objectID == "" {
-		// Prefer the local scope (real variables) over the script scope, which
-		// only exposes __filename.
-		t.mu.Lock()
-		frames := t.lastFrames
-		t.mu.Unlock()
-		if len(frames) > 0 {
-			if frame, ok := frames[0].(map[string]any); ok {
-				if scopes, ok := frame["scopes"].([]any); ok {
-					fallback := ""
-					for _, item := range scopes {
-						scope, ok := item.(map[string]any)
-						if !ok {
-							continue
-						}
-						id, _ := scope["object_id"].(string)
-						if id == "" {
-							continue
-						}
-						switch scope["type"] {
-						case "local":
-							objectID = id
-						case "script", "global":
-						default:
-							if fallback == "" {
-								fallback = id
-							}
-						}
-						if objectID != "" {
-							break
-						}
-					}
-					if objectID == "" {
-						objectID = fallback
-					}
-				}
-			}
+		if len(frames) == 0 {
+			return map[string]any{"ok": false,
+				"error": "当前没有暂停的调用栈；先用 action=hit 命中断点再 inspect"}, nil
+		}
+		if frameIndex < 0 || frameIndex >= len(frames) {
+			frameIndex = 0
+		}
+		if frame, ok := frames[frameIndex].(map[string]any); ok {
+			objectID = pickScope(frame)
 		}
 	}
 	if objectID == "" {
@@ -343,7 +410,7 @@ func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[str
 		"objectId": objectID, "ownProperties": true,
 	})
 	if err != nil {
-		return map[string]any{"ok": false, "error": err.Error()}, nil
+		return map[string]any{"ok": false, "error": "读取变量失败（若已 resume，objectId 会失效）: " + err.Error()}, nil
 	}
 	rows := []any{}
 	if list, ok := props["result"].([]any); ok {
@@ -362,28 +429,76 @@ func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[str
 			rows = append(rows, entry)
 		}
 	}
-	return map[string]any{"ok": true, "object_id": objectID, "properties": rows}, nil
+	return map[string]any{"ok": true, "object_id": objectID, "frame": frameIndex, "properties": rows}, nil
+}
+
+// pickScope prefers local variables over the script scope (only __filename).
+func pickScope(frame map[string]any) string {
+	scopes, ok := frame["scopes"].([]any)
+	if !ok {
+		return ""
+	}
+	fallback := ""
+	for _, item := range scopes {
+		scope, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := scope["object_id"].(string)
+		if id == "" {
+			continue
+		}
+		switch scope["type"] {
+		case "local", "block", "catch", "closure":
+			return id
+		case "script", "global":
+		default:
+			if fallback == "" {
+				fallback = id
+			}
+		}
+	}
+	return fallback
 }
 
 func (t *BreakpointTool) resume(ctx context.Context, svc *Service) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+	}
+	_, was, _ := t.state(conn)
 	_, err := sendDebugger(ctx, svc, "Debugger.resume", nil)
-	t.mu.Lock()
-	was := t.paused
-	t.paused = false
-	t.mu.Unlock()
 	if err != nil {
-		// Not being paused is a success from the caller's point of view: the
-		// runtime is running either way.
 		if strings.Contains(err.Error(), "while paused") {
+			t.clearPause(conn)
 			return map[string]any{"ok": true, "resumed": false,
 				"note": "运行时未处于暂停状态，无需恢复"}, nil
 		}
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	t.clearPause(conn)
 	return map[string]any{"ok": true, "resumed": true, "was_paused": was}, nil
 }
 
-func (t *BreakpointTool) list() map[string]any {
+func (t *BreakpointTool) remove(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	id := strings.TrimSpace(str(args, "breakpoint_id"))
+	if id == "" {
+		return map[string]any{"ok": false, "error": "breakpoint_id 必填（从 set_* 或 list 获取）"}, nil
+	}
+	if _, err := sendDebugger(ctx, svc, "Debugger.removeBreakpoint", map[string]any{"breakpointId": id}); err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	t.mu.Lock()
+	delete(t.breakpoints, id)
+	t.mu.Unlock()
+	return map[string]any{"ok": true, "removed": id}, nil
+}
+
+func (t *BreakpointTool) list(svc *Service) map[string]any {
+	conn := svc.current()
+	if conn != nil {
+		t.state(conn) // reset state if the connection changed
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	rows := []any{}
@@ -391,7 +506,7 @@ func (t *BreakpointTool) list() map[string]any {
 		rows = append(rows, bp)
 	}
 	return map[string]any{"ok": true, "breakpoints": rows, "paused": t.paused,
-		"note": "仅列出本工具下的断点；DevTools 面板的断点按 CDP 连接隔离，不会同步"}
+		"note": "仅列出本工具当前连接下的断点；DevTools 面板的断点按 CDP 连接隔离，不会同步。命中判定请看 hit 返回的 hit_breakpoints（reason 可能为 other）"}
 }
 
 func parseCallFrames(raw any) []any {
@@ -444,7 +559,7 @@ func parseCallFrames(raw any) []any {
 	return out
 }
 
-func readOpts(svc *Service, args map[string]any, waitMS int) cdp.ReadOptions {
+func readOpts(args map[string]any, waitMS int) cdp.ReadOptions {
 	methods := []string{}
 	if list, ok := args["method_filter"].([]any); ok {
 		for _, m := range list {
@@ -474,6 +589,9 @@ func friendlyBreakpointError(err error, column int) string {
 	text := err.Error()
 	if strings.Contains(text, "Could not resolve breakpoint") {
 		return fmt.Sprintf("断点位置无法解析：列 %d 可能超出脚本可执行范围，试试更小的值（如 0 或从 cdp_scripts 确认脚本长度）", column)
+	}
+	if strings.Contains(text, "Invalid scriptId") || strings.Contains(text, "No script for id") {
+		return "脚本 ID 无效：脚本可能已被卸载，重新调用 cdp_scripts 获取最新 script_id"
 	}
 	return text
 }
