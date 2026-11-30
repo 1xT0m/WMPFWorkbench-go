@@ -1051,7 +1051,7 @@
   },
   {
     "name": "scan.rules",
-    "description": "列出、新增、修改或删除敏感扫描规则。",
+    "description": "敏感扫描规则管理；action 必填（默认 list）：list 列出全部；add 需 name + pattern（severity 默认 info），返回 rule.id；update 需 id（来自 add 返回的 rule.id），可改 name/pattern/severity/enabled；remove 需 id。失败返回 ok=false + reason。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1069,25 +1069,25 @@
         },
         "name": {
           "type": "string",
-          "description": "名称",
+          "description": "规则名称（仅 add/update 使用）",
           "default": "",
           "title": "名称"
         },
         "pattern": {
           "type": "string",
-          "description": "正则表达式",
+          "description": "正则表达式（仅 add/update 使用）",
           "default": "",
           "title": "正则"
         },
         "severity": {
           "type": "string",
-          "description": "严重度",
+          "description": "严重度（仅 add/update 使用，默认 info）",
           "default": "info",
           "title": "严重度"
         },
         "id": {
           "type": "string",
-          "description": "脚本或规则标识",
+          "description": "规则 id（add 返回的 rule.id；update/remove 必填）",
           "default": "",
           "title": "标识"
         },
@@ -1095,7 +1095,7 @@
           "type": "boolean",
           "default": true,
           "title": "是否启用",
-          "description": "是否启用规则"
+          "description": "是否启用（仅 update 使用）"
         }
       }
     }
