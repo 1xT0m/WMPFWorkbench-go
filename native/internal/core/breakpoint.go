@@ -69,21 +69,19 @@ func sendDebugger(ctx context.Context, svc *Service, method string, params map[s
 			rawParams = string(b)
 		}
 	}
+	// Session.Send already unwraps the protocol envelope and returns the
+	// command's `result` object, so parse it directly.
 	raw, err := conn.Send(ctx, method, json.RawMessage(rawParams), "")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
-	var response struct {
-		Result map[string]any `json:"result"`
-		Error  map[string]any `json:"error"`
+	result := map[string]any{}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, fmt.Errorf("%s 响应解析失败: %w", method, err)
+		}
 	}
-	if err := json.Unmarshal(raw, &response); err != nil {
-		return nil, fmt.Errorf("%s 响应解析失败: %w", method, err)
-	}
-	if response.Error != nil {
-		return nil, fmt.Errorf("%s: %s", method, fmt.Sprint(response.Error["message"]))
-	}
-	return response.Result, nil
+	return result, nil
 }
 
 func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[string]any) (any, error) {
@@ -104,20 +102,8 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	// Optional source: execute it with the sourceURL comment so V8 gives the
-	// script a name DevTools can show in Sources.
-	if source := strings.TrimSpace(str(args, "source")); source != "" {
-		expr := source + "\n//# sourceURL=" + name + ".js"
-		conn := svc.current()
-		if conn == nil {
-			return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
-		}
-		params, _ := json.Marshal(map[string]any{"expression": expr, "returnByValue": true,
-			"awaitPromise": false})
-		if _, err := conn.Send(ctx, "Runtime.evaluate", json.RawMessage(params), ""); err != nil {
-			return map[string]any{"ok": false, "error": "执行注入脚本失败: " + err.Error()}, nil
-		}
-	}
+	// Install the breakpoint BEFORE running the source, otherwise the script
+	// has already finished and the breakpoint can never be hit.
 	pattern := name + `.js`
 	if !strings.Contains(name, ".") {
 		pattern = name + `\\.js`
@@ -128,10 +114,37 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
+	// Execute the source with a sourceURL so the pending breakpoint resolves
+	// and the run pauses. A paused runtime makes Runtime.evaluate block until
+	// resume, so do it asynchronously.
+	if source := strings.TrimSpace(str(args, "source")); source != "" {
+		conn := svc.current()
+		if conn == nil {
+			return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+		}
+		expr := source + "\n//# sourceURL=" + name + ".js"
+		go func() {
+			defer func() { _ = recover() }()
+			params, _ := json.Marshal(map[string]any{"expression": expr, "returnByValue": true,
+				"awaitPromise": false})
+			_, _ = conn.Send(context.Background(), "Runtime.evaluate", json.RawMessage(params), "")
+		}()
+	}
 	id, _ := result["breakpointId"].(string)
+	// Remember the cursor before the trigger so hit() will not miss the pause
+	// that the source execution is about to produce.
+	cursor := ""
+	if conn := svc.current(); conn != nil {
+		if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
+			cursor = page.NextCursor
+		}
+	}
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "name", "name": name,
 		"line": line, "column": column, "locations": result["locations"]}
+	if cursor != "" {
+		t.cursor = cursor
+	}
 	t.mu.Unlock()
 	return map[string]any{"ok": true, "breakpoint_id": id, "name": name,
 		"line": line, "column": column, "locations": result["locations"],
@@ -180,12 +193,18 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	// Take the cursor BEFORE waiting so a pause triggered concurrently is not missed.
-	page, err := conn.Buffer.Read(ctx, readOpts(svc, args, 0))
-	if err != nil {
-		return map[string]any{"ok": false, "error": "读取游标失败: " + err.Error()}, nil
+	// Prefer the cursor recorded by set_by_name (taken before the trigger), so
+	// a pause that already happened is still readable. Otherwise start now.
+	t.mu.Lock()
+	cursor := t.cursor
+	t.mu.Unlock()
+	if cursor == "" {
+		page, err := conn.Buffer.Read(ctx, readOpts(svc, args, 0))
+		if err != nil {
+			return map[string]any{"ok": false, "error": "读取游标失败: " + err.Error()}, nil
+		}
+		cursor = page.NextCursor
 	}
-	cursor := page.NextCursor
 	waitMS := 2000
 	if v, ok := args["wait_ms"]; ok {
 		waitMS = intValue(v)
@@ -193,7 +212,7 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	if waitMS < 0 || waitMS > 3000 {
 		waitMS = 2000
 	}
-	page, err = conn.Buffer.Read(ctx, readOpts(svc, map[string]any{
+	page, err := conn.Buffer.Read(ctx, readOpts(svc, map[string]any{
 		"method_filter": []any{"Debugger.paused"}, "wait_ms": waitMS, "limit": 3,
 		"since": cursor,
 	}, waitMS))
