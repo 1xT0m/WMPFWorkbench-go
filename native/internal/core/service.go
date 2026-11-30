@@ -1076,6 +1076,10 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			s.breakpoints = tool
 		}
 		return tool.Call(ctx, s, args)
+	case "console.list":
+		return s.consoleList(ctx, args)
+	case "console.eval":
+		return s.consoleEval(ctx, args)
 	case "cloud_capture.install":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")

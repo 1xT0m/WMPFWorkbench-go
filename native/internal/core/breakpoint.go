@@ -104,6 +104,10 @@ func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string
 		return t.remove(ctx, svc, args)
 	case "pause_on_exceptions":
 		return t.pauseOnExceptions(ctx, svc, args)
+	case "evaluate":
+		return t.evaluate(ctx, svc, args)
+	case "set_variable":
+		return t.setVariable(ctx, svc, args)
 	case "list":
 		return t.list(svc), nil
 	default:
@@ -192,7 +196,7 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "name", "name": name,
 		"line": line, "column": column, "locations": result["locations"],
-		"condition": params["condition"]}
+		"condition": params["condition"], "note": strings.TrimSpace(str(args, "note"))}
 	t.mu.Unlock()
 	// Execute the source asynchronously: a paused runtime makes Runtime.evaluate
 	// block until resume, so this call would otherwise hang the tool.
@@ -259,7 +263,7 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "script", "script_id": scriptID,
 		"line": line, "column": column, "actual_location": result["actualLocation"],
-		"condition": params["condition"]}
+		"condition": params["condition"], "note": strings.TrimSpace(str(args, "note"))}
 	t.mu.Unlock()
 	return map[string]any{"ok": true, "breakpoint_id": id, "script_id": scriptID,
 		"line": line, "column": column, "actual_location": result["actualLocation"]}, nil
@@ -516,6 +520,146 @@ func (t *BreakpointTool) pauseOnExceptions(ctx context.Context, svc *Service, ar
 		"hint": "异常触发后可用 action=hit 读取暂停栈；用 state=none 关闭"}, nil
 }
 
+// evaluate runs an expression in the paused frame's scope. This is how an agent
+// actually inspects or calls things at a breakpoint: local variables, closures
+// and functions are all reachable, and object results carry an objectId for
+// further property expansion.
+func (t *BreakpointTool) evaluate(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+	}
+	_, paused, frames := t.state(conn)
+	if !paused || len(frames) == 0 {
+		return map[string]any{"ok": false, "error": "运行时未暂停；先用 action=hit 命中断点再求值"}, nil
+	}
+	frameIndex := 0
+	if v, ok := args["frame"]; ok {
+		frameIndex = intValue(v)
+	}
+	if frameIndex < 0 || frameIndex >= len(frames) {
+		frameIndex = 0
+	}
+	frame, _ := frames[frameIndex].(map[string]any)
+	callFrameID, _ := frame["call_frame_id"].(string)
+	if callFrameID == "" {
+		return map[string]any{"ok": false, "error": "该栈帧缺少 call_frame_id"}, nil
+	}
+	expression := strings.TrimSpace(str(args, "expression"))
+	if expression == "" {
+		return map[string]any{"ok": false, "error": "expression 必填"}, nil
+	}
+	result, err := sendDebugger(ctx, svc, "Debugger.evaluateOnCallFrame", map[string]any{
+		"callFrameId": callFrameID, "expression": expression,
+		"returnByValue": true, "generatePreview": true,
+	})
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	out := map[string]any{"ok": true, "frame": frameIndex, "expression": expression}
+	if value, ok := result["result"].(map[string]any); ok {
+		out["result"] = normalizeRemoteObject(value)
+	}
+	if exc, ok := result["exceptionDetails"].(map[string]any); ok && exc != nil {
+		out["ok"] = false
+		out["exception"] = normalizeException(exc)
+	}
+	return out, nil
+}
+
+// setVariable assigns a new value to a paused variable. scope_index is the
+// position in the frame's scope chain (0-based), matching the scopes returned
+// by hit.
+func (t *BreakpointTool) setVariable(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
+	}
+	_, paused, frames := t.state(conn)
+	if !paused || len(frames) == 0 {
+		return map[string]any{"ok": false, "error": "运行时未暂停；先用 action=hit 命中断点"}, nil
+	}
+	frameIndex := 0
+	if v, ok := args["frame"]; ok {
+		frameIndex = intValue(v)
+	}
+	if frameIndex < 0 || frameIndex >= len(frames) {
+		frameIndex = 0
+	}
+	frame, _ := frames[frameIndex].(map[string]any)
+	callFrameID, _ := frame["call_frame_id"].(string)
+	if callFrameID == "" {
+		return map[string]any{"ok": false, "error": "该栈帧缺少 call_frame_id"}, nil
+	}
+	variable := strings.TrimSpace(str(args, "variable"))
+	if variable == "" {
+		return map[string]any{"ok": false, "error": "variable 必填"}, nil
+	}
+	scopeIndex := 0
+	if v, ok := args["scope_index"]; ok {
+		scopeIndex = intValue(v)
+	}
+	rawValue := str(args, "value")
+	callArg := map[string]any{"value": decodeLiteral(rawValue)}
+	result, err := sendDebugger(ctx, svc, "Debugger.setVariableValue", map[string]any{
+		"scopeNumber": scopeIndex, "variableName": variable,
+		"newValue": callArg, "callFrameId": callFrameID,
+	})
+	if err != nil {
+		return map[string]any{"ok": false, "error": friendlyVariableError(err)}, nil
+	}
+	return map[string]any{"ok": true, "frame": frameIndex, "scope_index": scopeIndex,
+		"variable": variable, "value": callArg["value"], "result": result}, nil
+}
+
+// normalizeRemoteObject turns a CDP RemoteObject into a compact shape.
+func normalizeRemoteObject(value map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range []string{"type", "subtype", "className", "description", "value", "objectId", "unserializableValue"} {
+		if v, ok := value[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// normalizeException extracts the useful fields from exceptionDetails.
+func normalizeException(exc map[string]any) map[string]any {
+	out := map[string]any{}
+	if text, ok := exc["text"].(string); ok {
+		out["text"] = text
+	}
+	if line, ok := exc["lineNumber"]; ok {
+		out["line"] = line
+	}
+	if ex, ok := exc["exception"].(map[string]any); ok {
+		out["exception"] = normalizeRemoteObject(ex)
+	}
+	return out
+}
+
+// decodeLiteral converts "123"/"true"/"null"/JSON text into a typed value so a
+// string assignment of a number does not write a string.
+func decodeLiteral(raw string) any {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
+		return decoded
+	}
+	return raw
+}
+
+func friendlyVariableError(err error) string {
+	text := err.Error()
+	if strings.Contains(text, "Invalid scope number") || strings.Contains(text, "scope") {
+		return "作用域序号无效：scope_index 对应 hit 返回的 scopes 下标（0 开始），local 通常是 0"
+	}
+	return text
+}
+
 func (t *BreakpointTool) remove(ctx context.Context, svc *Service, args map[string]any) (any, error) {
 	id := strings.TrimSpace(str(args, "breakpoint_id"))
 	if id == "" {
@@ -573,12 +717,12 @@ func parseCallFrames(raw any) []any {
 		}
 		scopes := []any{}
 		if chain, ok := frame["scopeChain"].([]any); ok {
-			for _, s := range chain {
+			for idx, s := range chain {
 				scope, ok := s.(map[string]any)
 				if !ok {
 					continue
 				}
-				entry := map[string]any{"type": scope["type"]}
+				entry := map[string]any{"type": scope["type"], "index": idx}
 				if name, ok := scope["name"].(string); ok && name != "" {
 					entry["name"] = name
 				}

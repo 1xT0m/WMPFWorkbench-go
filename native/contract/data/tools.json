@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp.breakpoint",
-    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，传 source 会先下断点再异步执行，可传 condition 做条件断点）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（已暂停则直接返回，不空等）；step 步进(over/into/out)；inspect 读作用域变量(可指定 frame)；resume 恢复；remove 删除断点；pause_on_exceptions 设置异常断点(none/caught/uncaught/all)；list 列出当前连接的断点。\n典型流程：set_by_name(source=脚本源码) → hit → inspect → step → resume。命中判定看 hit_by_breakpoint / hit_breakpoints 是否非空（本引擎 reason 可能为 \"other\"）；断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
+    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，可传 source 与 condition，可加 note 备注）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（已暂停则直接返回）；step 步进；inspect 读作用域变量；evaluate 在暂停帧内求值（可调用函数、读闭包）；set_variable 修改暂停帧内的变量；resume 恢复；remove 删除断点；pause_on_exceptions 异常断点；list 列出当前连接的断点（含 note/condition）。\n典型流程：set_by_name(source=脚本源码, note=\"为什么要断\") → hit → inspect/evaluate → set_variable → step → resume。命中判定看 hit_by_breakpoint 或 hit_breakpoints 是否非空（本引擎 reason 可能为 other）。断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -348,6 +348,8 @@
             "hit",
             "step",
             "inspect",
+            "evaluate",
+            "set_variable",
             "resume",
             "remove",
             "pause_on_exceptions",
@@ -425,10 +427,78 @@
             "all"
           ],
           "description": "pause_on_exceptions 用，默认 all；none 关闭"
+        },
+        "note": {
+          "type": "string",
+          "title": "备注",
+          "description": "set_* 用：给断点加说明，list 时可区分各断点的用途"
+        },
+        "expression": {
+          "type": "string",
+          "title": "表达式",
+          "description": "evaluate 用：在暂停栈帧的作用域里求值"
+        },
+        "scope_index": {
+          "type": "integer",
+          "title": "作用域序号",
+          "description": "set_variable 用：hit 返回的 scopes[].index（0 开始）"
+        },
+        "variable": {
+          "type": "string",
+          "title": "变量名",
+          "description": "set_variable 用：要修改的变量名"
+        },
+        "value": {
+          "type": "string",
+          "title": "新值",
+          "description": "set_variable 用：数字/布尔/JSON 会按类型写入，其余按字符串"
         }
       },
       "required": [
         "action"
+      ]
+    }
+  },
+  {
+    "name": "console.list",
+    "description": "结构化读取小程序运行时的 console 输出（Runtime.consoleAPICalled）。返回 level、拼好的 text、带类型的 args，以及调用栈。用 next_cursor 续读增量。比 cdp_events 直接读原始事件省去解析步骤。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "since": {
+          "type": "string",
+          "title": "游标",
+          "description": "省略则从最早保留事件读；传上次 next_cursor 续读"
+        },
+        "limit": {
+          "type": "integer",
+          "title": "数量",
+          "description": "1..200，默认 100"
+        },
+        "wait_ms": {
+          "type": "integer",
+          "title": "等待毫秒",
+          "description": "0..3000，默认 0 立即返回"
+        }
+      }
+    }
+  },
+  {
+    "name": "console.eval",
+    "description": "在页面上下文执行表达式，返回 console 风格的文本渲染与原始类型信息（含 objectId）。适合快速看一个值，不必自己解析 Runtime.evaluate 的返回。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "expression": {
+          "type": "string",
+          "title": "表达式",
+          "description": "要执行的 JS 表达式"
+        }
+      },
+      "required": [
+        "expression"
       ]
     }
   },
