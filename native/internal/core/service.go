@@ -29,6 +29,7 @@ import (
 	"wmpfworkbench/internal/loginsvc"
 	"wmpfworkbench/internal/netlog"
 	"wmpfworkbench/internal/netdb"
+	"wmpfworkbench/internal/wechat"
 	"wmpfworkbench/internal/source"
 	"wmpfworkbench/internal/wxapkg"
 )
@@ -394,6 +395,7 @@ type Service struct {
 	Account  *account.Client
 	Local    *catalog.Local
 	Online   *catalog.Online
+	Wechat   *wechat.Searcher
 	Jobs     *wxapkg.Manager
 	LoginSvc *loginsvc.Manager
 	Dump     *dumpclient.Client
@@ -479,7 +481,7 @@ func New(p app.Paths) *Service {
 	})
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
-	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
+	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
 	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
 		svc.netDB = store
 		// Keep seven days of history; cleanup runs in the background.
@@ -707,26 +709,78 @@ func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Ses
 }
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
-func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
-	switch name {
-	case "search_mini_programs":
-		if str(args, "source") == "online" {
-			out, err := s.Online.Search(ctx, str(args, "keyword"), integer(args, "limit"))
-			if err != nil {
-				return map[string]any{"keyword": str(args, "keyword"), "source": "official_online_search", "grade": "blocked", "error": err.Error()}, nil
+
+// searchMiniPrograms dispatches to one of four backends:
+//
+//	wechat  — WeChat's own pcmsgchannel service via the local wx-search sidecar
+//	yyb     — 应用宝 online search (needs a pcyyb session)
+//	offline — the local package index
+//	auto    — wechat when the sidecar exists, otherwise yyb
+func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (any, error) {
+	keyword := str(args, "keyword")
+	limit := integer(args, "limit")
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
+	source := strings.ToLower(strings.TrimSpace(str(args, "source")))
+	if source == "" || source == "auto" {
+		if s.Wechat != nil && s.Wechat.Available() {
+			source = "wechat"
+		} else {
+			source = "yyb"
+		}
+	}
+	switch source {
+	case "wechat":
+		if s.Wechat == nil || !s.Wechat.Available() {
+			return map[string]any{"keyword": keyword, "source": "wechat",
+				"grade": "unavailable",
+				"error": "微信搜索不可用：未找到 wx-search.exe 或账号数据"},
+				nil
+		}
+		out, err := s.Wechat.Search(ctx, keyword, limit)
+		if err != nil {
+			// Keep whatever partial payload the sidecar produced (code/stage).
+			merged := map[string]any{"keyword": keyword, "source": "wechat",
+				"grade": "blocked", "error": err.Error()}
+			for k, v := range out {
+				if k != "ok" {
+					merged[k] = v
+				}
 			}
-			return out, nil
+			return merged, nil
 		}
-		limit := integer(args, "limit")
-		if limit < 1 || limit > 100 {
-			return nil, errors.New("limit 应为 1–100")
+		out["keyword"] = keyword
+		out["grade"] = "confirmed"
+		out["source"] = "wechat"
+		out["note"] = "微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致；服务端有风控，避免高频调用"
+		return out, nil
+	case "yyb", "online":
+		out, err := s.Online.Search(ctx, keyword, limit)
+		if err != nil {
+			return map[string]any{"keyword": keyword, "source": "yyb", "grade": "blocked", "error": err.Error()}, nil
 		}
-		items, err := s.Local.Search(ctx, str(args, "keyword"), limit)
+		return out, nil
+	default: // offline
+		items, err := s.Local.Search(ctx, keyword, limit)
 		grade := "candidate"
 		if len(items) > 0 {
 			grade = "confirmed"
 		}
-		return map[string]any{"keyword": str(args, "keyword"), "hits": len(items), "items": items, "grade": grade, "source": "local_index", "note": "只覆盖本机索引，在线搜索请用 search_mini_programs"}, err
+		return map[string]any{"keyword": keyword, "hits": len(items), "items": items,
+			"grade": grade, "source": "offline",
+			"note": "只覆盖本机已下载索引；在线搜索请把 source 设为 wechat 或 yyb"}, err
+	}
+}
+
+// WechatSearchAvailable reports whether the optional sidecar is usable.
+func (s *Service) WechatSearchAvailable() bool {
+	return s.Wechat != nil && s.Wechat.Available()
+}
+func (s *Service) Call(ctx context.Context, name string, args map[string]any) (any, error) {
+	switch name {
+	case "search_mini_programs":
+		return s.searchMiniPrograms(ctx, args)
 	case "index":
 		return s.index(ctx, args)
 	case "get_app_detail":

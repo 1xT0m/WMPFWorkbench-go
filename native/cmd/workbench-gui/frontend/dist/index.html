@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>小程序工作台</title>
 <style>
+/* 来源下拉：容纳「应用宝」这类三字选项，避免文字被挤压 */
+.sourceSelect{min-width:96px;padding:6px 28px 6px 10px;text-align:left;}
+.sourceSelect option{padding:4px 8px;}
+
 :root{
   --bg:#ffffff; --surface-1:#f5f6f8; --surface-2:#ffffff; --surface-3:#eef1f6;
   --border:#e3e6ec; --divider:#eef1f5;
@@ -269,8 +273,8 @@ progress::-webkit-progress-value{background:var(--accent)}
         <p class="subtitle">小程序检索与打开；独立运行一次支持一个调试会话。</p>
         <div class="row" style="margin-bottom:8px">
           <input class="grow" id="keyword" placeholder="输入名称，例如：美团、京东…">
-          <select id="searchSource"><option value="online">在线</option><option value="local">本地</option></select>
-          <button class="primary" id="searchBtn">在线搜索</button>
+          <select id="searchSource" class="sourceSelect"></select>
+          <button class="primary" id="searchBtn">搜索</button>
         </div>
         <table><thead><tr><th>AppID</th><th>名称</th><th style="width:64px">类型</th><th style="width:130px">匹配方式</th><th>版本 / 大小</th><th style="width:70px">操作</th></tr></thead>
           <tbody id="resultBody"><tr><td colspan="6" class="muted">输入关键词开始搜索</td></tr></tbody></table>
@@ -1356,6 +1360,28 @@ function updateNavLabels() {
 }
 window.addEventListener('resize', updateNavLabels);
 window.addEventListener('DOMContentLoaded', bootstrap);
+
+// 初始化搜索来源：微信（可选 sidecar）/ 应用宝 / 离线
+(async function initSearchSources(){
+  const sel = $('searchSource');
+  if (!sel) return;
+  let caps = null;
+  try { caps = await api.SearchCapabilities(); } catch (e) { caps = null; }
+  const sources = (caps && caps.sources) || [
+    {value:'yyb', label:'应用宝'}, {value:'offline', label:'离线'}
+  ];
+  sel.innerHTML = '';
+  for (const src of sources) {
+    if (src.available === false) continue;
+    const opt = document.createElement('option');
+    opt.value = src.value;
+    opt.textContent = src.label;
+    sel.appendChild(opt);
+  }
+  // 有微信能力时默认选微信，否则应用宝。
+  const hasWechat = sources.some(s => s.value === 'wechat');
+  sel.value = hasWechat ? 'wechat' : 'yyb';
+})();
 </script>
 <script src="./js/dynamic/common.js"></script>
 <script src="./js/dynamic/capture-common.js"></script>

@@ -1,7 +1,7 @@
 [
   {
     "name": "search_mini_programs",
-    "description": "在线搜索收录的微信小程序/小游戏，返回 appid 供查询详情或独立启动使用。\n\n    source=online 使用当前登录账号在线搜索；local 查询本机缓存。limit 为本次结果裁剪，\n    不是服务端应用分页大小。名称不包含关键词的服务端结果会明确标记。\n    注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；\n    在线搜索命中的 appid 不保证能直接独立启动。\n    ",
+    "description": "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\nsource 可选四种来源：\n  wechat  — 微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致，需要本机存在 wx-search.exe 与已登录账号数据；服务端有风控，避免高频调用。\n  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话。\n  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n  auto    — 默认；有 wechat 能力时用 wechat，否则回退 yyb。\n\nlimit 是本次返回的裁剪数量，不是服务端分页大小（微信接口固定返回最多 50 条）。\n注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；在线搜索命中的 appid 不保证能直接独立启动。",
     "inputSchema": {
       "properties": {
         "keyword": {
@@ -16,14 +16,18 @@
           "description": "返回数量上限"
         },
         "source": {
-          "default": "online",
+          "type": "string",
+          "title": "来源",
+          "default": "auto",
           "enum": [
+            "auto",
+            "wechat",
+            "yyb",
+            "offline",
             "online",
             "local"
           ],
-          "title": "来源",
-          "type": "string",
-          "description": "数据来源"
+          "description": "auto=有微信能力则微信否则应用宝；wechat=微信同源接口；yyb/online=应用宝；offline/local=本机索引"
         },
         "include_unlisted": {
           "type": "boolean",
@@ -39,8 +43,18 @@
       "type": "object",
       "examples": [
         {
+          "keyword": "记账",
+          "source": "wechat",
+          "limit": 5
+        },
+        {
           "keyword": "羊了个羊",
-          "source": "online",
+          "source": "auto",
+          "limit": 5
+        },
+        {
+          "keyword": "美团",
+          "source": "offline",
           "limit": 5
         }
       ]

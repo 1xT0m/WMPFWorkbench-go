@@ -646,8 +646,14 @@ func (b *Backend) Search(keyword, source string) (any, error) {
 	if strings.TrimSpace(keyword) == "" {
 		return map[string]any{"items": []any{}, "hits": 0}, nil
 	}
-	if source != "local" {
-		source = "online"
+	switch source {
+	case "local":
+		source = "offline"
+	case "online":
+		source = "yyb"
+	case "wechat", "yyb", "offline", "auto":
+	default:
+		source = "auto"
 	}
 	b.logf("搜索：%s（%s）", keyword, source)
 	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{"keyword": keyword, "source": source, "limit": 30})
@@ -656,6 +662,19 @@ func (b *Backend) Search(keyword, source string) (any, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// SearchCapabilities tells the UI which search backends are usable right now.
+func (b *Backend) SearchCapabilities() map[string]any {
+	wechat := b.svc.WechatSearchAvailable()
+	sources := []any{
+		map[string]any{"value": "yyb", "label": "应用宝", "available": true},
+	}
+	if wechat {
+		sources = append([]any{map[string]any{"value": "wechat", "label": "微信", "available": true}}, sources...)
+	}
+	sources = append(sources, map[string]any{"value": "offline", "label": "离线", "available": true})
+	return map[string]any{"wechat": wechat, "sources": sources}
 }
 
 func (b *Backend) Launch(appid, entry string, seconds int, hide bool) (any, error) {
