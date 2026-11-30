@@ -208,7 +208,7 @@
   },
   {
     "name": "cdp_connect",
-    "description": "连接 CDP 目标并缓存会话；重连会关闭上一次连接。\n\n    省略 base 时自动使用当前会话的调试桥 ws（多会话各有端口，如 62000/62001）；62000 只是兜底。target_substr 仅在\n    base 为 HTTP 发现地址（如 http://127.0.0.1:9222）时生效；默认参数下无效。\n    会话内发生小程序跳转后无需重连：桥会转发给新的活跃小程序，但旧的 JS 上下文\n    已销毁，需重新执行 Runtime.enable 并重新建立 context。",
+    "description": "连接 CDP 目标并缓存会话。带 session_id 时直接切换到该会话的连接（连接池里有就复用，不关闭其他会话的桥；二跳会话按 cdp_port 重建 ws）；省略 session_id 时用 base 连接，base 也省略则连当前活动会话。多会话各有端口（如 62000/62001），切换后 CDP 命令作用于新会话。target_substr 仅在 HTTP 发现地址时生效。",
     "inputSchema": {
       "properties": {
         "target_substr": {
@@ -218,14 +218,13 @@
           "description": "目标筛选字符串"
         },
         "base": {
-          "default": "ws://127.0.0.1:62000",
           "title": "基地址",
           "type": "string",
-          "description": "CDP 基础地址"
+          "description": "CDP 基础地址；省略=当前活动会话；显式指定 session_id 时以 session_id 为准"
         },
         "session_id": {
           "type": "string",
-          "description": "运行会话 ID",
+          "description": "运行会话 ID；提供时直接切换 CDP 到该会话（不重连其他桥）",
           "title": "会话 ID"
         }
       },

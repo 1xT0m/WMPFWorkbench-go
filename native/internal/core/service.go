@@ -105,7 +105,22 @@ func (s *Service) sessionWebsocket(id string) string {
 	for _, row := range s.Sessions() {
 		if sid, _ := row["session_id"].(string); sid == id {
 			ws, _ := row["cdp_websocket"].(string)
-			return ws
+			if ws != "" {
+				return ws
+			}
+			// Two-hop sessions close the bridge applet and clear cdp_websocket,
+			// but cdp_port is still reported. Rebuild the ws from that port so
+			// SelectSession can switch to such a session instead of silently
+			// landing on the active bridge.
+			if port := row["cdp_port"]; port != nil {
+				switch v := port.(type) {
+				case int:
+					return fmt.Sprintf("ws://127.0.0.1:%d", v)
+				case float64:
+					return fmt.Sprintf("ws://127.0.0.1:%d", int(v))
+				}
+			}
+			return ""
 		}
 	}
 	return ""
@@ -943,13 +958,10 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
-		base := str(args, "base")
 		if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
-			if ws := s.sessionWebsocket(sid); ws != "" {
-				base = ws
-			}
+			return s.SelectSession(ctx, sid)
 		}
-		return s.connect(ctx, base, str(args, "target_substr"))
+		return s.connect(ctx, str(args, "base"), str(args, "target_substr"))
 	case "cdp_evaluate":
 		conn := s.connForArgs(ctx, args)
 		if conn == nil {
@@ -1255,7 +1267,7 @@ func (s *Service) targets(ctx context.Context, base string) (any, error) {
 	return map[string]any{"base": base, "version": version, "targets": targets}, nil
 }
 func (s *Service) preferredCDPBase(base string) string {
-	if base != "" && base != "ws://127.0.0.1:62000" {
+	if base != "" {
 		return base
 	}
 	sessions := s.Sessions()
