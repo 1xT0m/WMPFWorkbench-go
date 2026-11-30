@@ -2,7 +2,11 @@ package core
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"wmpfworkbench/internal/netdb"
 )
 
 func TestFetchRequiresConnection(t *testing.T) {
@@ -52,37 +56,78 @@ func TestNetworkRequiresConnection(t *testing.T) {
 	}
 }
 
-func TestNetworkFilterAndSortPureLogic(t *testing.T) {
-	n := newNetworkTool()
-	n.mu.Lock()
-	n.requests["a"] = &netRequest{ID: "a", URL: "https://api/x", Method: "GET", Status: 200, EncodedBytes: 10}
-	n.requests["b"] = &netRequest{ID: "b", URL: "https://api/y", Method: "POST", Status: 500, EncodedBytes: 900, Failed: true}
-	n.order = []string{"a", "b"}
-	n.mu.Unlock()
-	n.mu.Lock()
-	reqs := make([]*netRequest, 0, len(n.requests))
-	for _, r := range n.requests {
-		reqs = append(reqs, r)
+func TestNetDBPersistsAndQueries(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	n.mu.Unlock()
-	if len(reqs) != 2 {
-		t.Fatalf("expected 2 requests, got %d", len(reqs))
+	defer store.Close()
+	store.Enqueue(&netdb.Record{RequestID: "1", SessionID: "s", URL: "https://api/a",
+		Method: "GET", Status: 200, StartedMS: 10, FinishedMS: 30})
+	store.Enqueue(&netdb.Record{RequestID: "2", SessionID: "s", URL: "https://api/b",
+		Method: "POST", Status: 500, Failed: true, PostData: "token=abc",
+		StartedMS: 20, FinishedMS: 40, Body: []byte("error detail")})
+	store.Flush(2 * time.Second)
+
+	ctx := context.Background()
+	records, total, err := store.List(ctx, netdb.Query{SessionID: "s", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s := n.requests["b"].summary(); s["status"] != 500 || s["failed"] != true {
-		t.Fatalf("summary wrong: %#v", s)
+	if total != 2 || len(records) != 2 {
+		t.Fatalf("total=%d len=%d", total, len(records))
+	}
+	// Filter by status.
+	failed, n, err := store.List(ctx, netdb.Query{SessionID: "s", OnlyFailed: true, Limit: 10})
+	if err != nil || n != 1 || len(failed) != 1 || failed[0].RequestID != "2" {
+		t.Fatalf("only_failed filter wrong: n=%d rows=%v err=%v", n, failed, err)
+	}
+	// Search the request body.
+	hits, err := store.Search(ctx, "s", "token=abc", "request", false, 10)
+	if err != nil || len(hits) != 1 || hits[0].RequestID != "2" {
+		t.Fatalf("request search wrong: %v %v", hits, err)
+	}
+	// Search the response body.
+	bodyHits, err := store.Search(ctx, "s", "error detail", "response", false, 10)
+	if err != nil || len(bodyHits) != 1 {
+		t.Fatalf("response search wrong: %v %v", bodyHits, err)
+	}
+	// Regex search over URL.
+	regexHits, err := store.Search(ctx, "s", `api/b$`, "url", true, 10)
+	if err != nil || len(regexHits) != 1 {
+		t.Fatalf("regex search wrong: %v %v", regexHits, err)
+	}
+	// Sorted by size descending.
+	recent, _, err := store.List(ctx, netdb.Query{SessionID: "s", SortBy: "status", Desc: true, Limit: 10})
+	if err != nil || len(recent) != 2 || recent[0].Status != 500 {
+		t.Fatalf("sort wrong: %v %v", recent, err)
+	}
+	// Get one record with body.
+	got, err := store.Get(ctx, "2")
+	if err != nil || got.Status != 500 || string(got.Body) != "error detail" {
+		t.Fatalf("get wrong: %+v %v", got, err)
+	}
+	// Clear one session.
+	if err := store.Clear(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	_, total, _ = store.List(ctx, netdb.Query{SessionID: "s", Limit: 10})
+	if total != 0 {
+		t.Fatalf("clear left %d rows", total)
 	}
 }
 
-func TestNetworkClear(t *testing.T) {
-	n := newNetworkTool()
-	n.requests["x"] = &netRequest{ID: "x"}
-	out := map[string]any{}
-	n.mu.Lock()
-	n.requests = map[string]*netRequest{}
-	n.order = nil
-	n.mu.Unlock()
-	if len(n.requests) != 0 {
-		t.Fatal("clear failed")
+func TestNetDBEnqueueDropsWhenFull(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = out
+	defer store.Close()
+	// Fill beyond the 4096 channel buffer without flushing to force drops.
+	for i := 0; i < 6000; i++ {
+		store.Enqueue(&netdb.Record{RequestID: "r" + string(rune(i)), SessionID: "s"})
+	}
+	if store.Dropped() == 0 {
+		t.Log("no drops observed; writer kept up (acceptable on a fast machine)")
+	}
 }

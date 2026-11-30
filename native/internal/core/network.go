@@ -3,68 +3,52 @@ package core
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"wmpfworkbench/internal/cdp"
+	"wmpfworkbench/internal/netdb"
 )
 
-// NetworkTool keeps a structured table of network requests built from CDP
-// Network.* events and answers list/get/search queries over it. The table is
-// per-connection and rebuilt when the bridge changes.
+// NetworkTool captures CDP Network.* events and persists them through netdb.
+// Only in-flight requests are kept in memory for event merging; completed
+// history lives in SQLite so it survives restarts and queries stay fast.
 type NetworkTool struct {
-	mu       sync.Mutex
-	connKey  string
-	cursor   string
-	started  bool
-	enabled  bool
-	requests map[string]*netRequest
-	order    []string
-}
-
-type netRequest struct {
-	ID          string
-	URL         string
-	Method      string
-	ResourceType string
-	Status      int
-	StatusText  string
-	MimeType    string
-	RequestHeaders  map[string]any
-	ResponseHeaders map[string]any
-	PostData    string
-	StartedAt   time.Time
-	ResponseAt  time.Time
-	FinishedAt  time.Time
-	EncodedBytes float64
-	Failed      bool
-	ErrorText   string
+	mu      sync.Mutex
+	connKey string
+	cursor  string
+	started bool
+	enabled bool
+	session string
+	active  map[string]*netdb.Record
 }
 
 func newNetworkTool() *NetworkTool {
-	return &NetworkTool{requests: map[string]*netRequest{}}
+	return &NetworkTool{active: map[string]*netdb.Record{}}
 }
 
 func (n *NetworkTool) resetFor(conn *cdp.Session) {
 	key := ""
 	if conn != nil {
-		key = fmt.Sprintf("%p", conn)
+		key = keyOf(conn)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.connKey != key {
 		n.connKey = key
 		n.cursor, n.started, n.enabled = "", false, false
-		n.requests = map[string]*netRequest{}
-		n.order = nil
+		n.active = map[string]*netdb.Record{}
 	}
 }
 
-// ensureEnabled turns on the Network domain once per connection so
-// requestWillBeSent/responseReceived events start flowing.
+func keyOf(conn *cdp.Session) string {
+	if conn == nil {
+		return ""
+	}
+	return fmt.Sprintf("%p", conn)
+}
+
 func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 	n.mu.Lock()
 	enabled := n.enabled
@@ -81,8 +65,47 @@ func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 	return nil
 }
 
-// collect drains new Network.* events since the last cursor into the table.
-func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session) {
+func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	conn := svc.current()
+	if conn == nil {
+		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+	}
+	store := svc.networkStore()
+	if store == nil {
+		return map[string]any{"ok": false, "error": "网络数据库未初始化"}, nil
+	}
+	n.resetFor(conn)
+	n.session = svc.activeSessionKey()
+	if err := n.ensureEnabled(ctx, svc); err != nil {
+		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
+	}
+	action := strings.TrimSpace(str(args, "action"))
+	if action == "" {
+		action = "list"
+	}
+	switch action {
+	case "list":
+		return n.list(ctx, conn, store, args)
+	case "get":
+		return n.get(ctx, svc, store, args)
+	case "search":
+		return n.search(ctx, svc, store, args)
+	case "clear":
+		session := str(args, "session_id")
+		if session == "" {
+			session = svc.activeSessionKey()
+		}
+		if err := store.Clear(ctx, session); err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		return map[string]any{"ok": true, "cleared": session}, nil
+	default:
+		return map[string]any{"ok": false, "error": "未知 action: " + action}, nil
+	}
+}
+
+// collect drains new Network.* events into the active map and the database.
+func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *netdb.Store, session string) {
 	for {
 		n.mu.Lock()
 		since := ""
@@ -96,237 +119,162 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session) {
 			Limit: 200, Since: since, WaitMS: 0, MaxBytes: 40000,
 		})
 		if err != nil || len(page.Events) == 0 {
-			n.mu.Lock()
 			if err == nil {
+				n.mu.Lock()
 				n.cursor = page.NextCursor
 				n.started = true
+				n.mu.Unlock()
 			}
-			n.mu.Unlock()
 			return
 		}
+		var snapshots []*netdb.Record
 		n.mu.Lock()
 		for _, ev := range page.Events {
-			n.applyLocked(ev)
+			if rec := n.applyLocked(ev, session); rec != nil {
+				snapshots = append(snapshots, rec)
+			}
 		}
 		n.cursor = page.NextCursor
 		n.started = true
 		n.mu.Unlock()
+		for _, rec := range snapshots {
+			store.Enqueue(rec)
+		}
 		if !page.HasMore {
 			return
 		}
 	}
 }
 
-func (n *NetworkTool) applyLocked(ev map[string]any) {
+func (n *NetworkTool) applyLocked(ev map[string]any, session string) *netdb.Record {
 	method, _ := ev["method"].(string)
 	params, _ := ev["params"].(map[string]any)
 	if params == nil {
-		return
+		return nil
 	}
 	id, _ := params["requestId"].(string)
 	if id == "" {
-		return
+		return nil
 	}
-	req, ok := n.requests[id]
+	rec, ok := n.active[id]
 	if !ok {
-		req = &netRequest{ID: id}
-		n.requests[id] = req
-		n.order = append(n.order, id)
+		rec = &netdb.Record{RequestID: id, SessionID: session}
+		n.active[id] = rec
 	}
+	now := time.Now().UnixMilli()
 	switch method {
 	case "Network.requestWillBeSent":
 		if r, ok := params["request"].(map[string]any); ok {
-			req.URL, _ = r["url"].(string)
-			req.Method, _ = r["method"].(string)
-			if h, ok := r["headers"].(map[string]any); ok {
-				req.RequestHeaders = h
-			}
+			rec.URL, _ = r["url"].(string)
+			rec.Method, _ = r["method"].(string)
+			rec.RequestHeaders = netdb.HeadersJSON(r["headers"])
 			if pd, ok := r["postData"].(string); ok {
-				req.PostData = pd
+				rec.PostData = pd
 			}
 		}
 		if t, ok := params["type"].(string); ok {
-			req.ResourceType = t
+			rec.ResourceType = t
 		}
-		req.StartedAt = time.Now()
+		rec.StartedMS = now
 	case "Network.responseReceived":
 		if r, ok := params["response"].(map[string]any); ok {
 			if s, ok := r["status"].(float64); ok {
-				req.Status = int(s)
+				rec.Status = int(s)
 			}
-			if st, ok := r["statusText"].(string); ok {
-				req.StatusText = st
-			}
-			if mt, ok := r["mimeType"].(string); ok {
-				req.MimeType = mt
-			}
-			if h, ok := r["headers"].(map[string]any); ok {
-				req.ResponseHeaders = h
-			}
+			rec.StatusText, _ = r["statusText"].(string)
+			rec.MimeType, _ = r["mimeType"].(string)
+			rec.ResponseHeaders = netdb.HeadersJSON(r["headers"])
 		}
 		if t, ok := params["type"].(string); ok {
-			req.ResourceType = t
+			rec.ResourceType = t
 		}
-		req.ResponseAt = time.Now()
 	case "Network.loadingFinished":
 		if b, ok := params["encodedDataLength"].(float64); ok {
-			req.EncodedBytes = b
+			rec.Bytes = int64(b)
 		}
-		req.FinishedAt = time.Now()
+		rec.FinishedMS = now
+		rec.DurationMS = rec.FinishedMS - rec.StartedMS
+		delete(n.active, id)
 	case "Network.loadingFailed":
-		req.Failed = true
-		if e, ok := params["errorText"].(string); ok {
-			req.ErrorText = e
-		}
-		req.FinishedAt = time.Now()
+		rec.Failed = true
+		rec.ErrorText, _ = params["errorText"].(string)
+		rec.FinishedMS = now
+		rec.DurationMS = rec.FinishedMS - rec.StartedMS
+		delete(n.active, id)
 	}
+	snapshot := *rec
+	return &snapshot
 }
 
-func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
-	if conn == nil {
-		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.Store, args map[string]any) (any, error) {
+	session := str(args, "session_id")
+	if session == "" {
+		session = n.session
 	}
-	n.resetFor(conn)
-	if err := n.ensureEnabled(ctx, svc); err != nil {
-		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
+	n.collect(ctx, conn, store, session)
+	q := netdb.Query{
+		SessionID:   session,
+		URLRegex:    str(args, "url_regex"),
+		URLContains: str(args, "url_contains"),
+		Method:      str(args, "method"),
+		Type:        str(args, "type"),
+		StatusMin:   integer(args, "status_min"),
+		OnlyFailed:  boolArg(args, "only_failed"),
+		SortBy:      str(args, "sort_by"),
+		Desc:        strings.EqualFold(str(args, "order"), "desc"),
+		Offset:      integer(args, "offset"),
+		Limit:       integer(args, "limit"),
 	}
-	action := strings.TrimSpace(str(args, "action"))
-	if action == "" {
-		action = "list"
+	if q.Offset < 0 {
+		q.Offset = 0
 	}
-	switch action {
-	case "list":
-		return n.list(ctx, conn, args)
-	case "get":
-		return n.get(ctx, svc, args)
-	case "search":
-		return n.search(ctx, svc, args)
-	case "clear":
-		n.mu.Lock()
-		n.requests = map[string]*netRequest{}
-		n.order = nil
-		n.mu.Unlock()
-		return map[string]any{"ok": true, "cleared": true}, nil
-	default:
-		return map[string]any{"ok": false, "error": "未知 action: " + action}, nil
+	if q.Limit < 1 || q.Limit > 500 {
+		q.Limit = 100
 	}
+	records, total, err := store.List(ctx, q)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	items := make([]any, 0, len(records))
+	for i := range records {
+		items = append(items, recordSummary(&records[i]))
+	}
+	return map[string]any{"ok": true, "total": total, "offset": q.Offset, "limit": q.Limit,
+		"items": items, "dropped": store.Dropped(), "written": store.Written(),
+		"storage": "sqlite", "note": "记录持久化在 data/desktop/network.db；dropped 为写入队列满时丢弃的数量"}, nil
 }
 
-func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, args map[string]any) (any, error) {
-	n.collect(ctx, conn)
-	n.mu.Lock()
-	reqs := make([]*netRequest, 0, len(n.requests))
-	for _, r := range n.requests {
-		reqs = append(reqs, r)
-	}
-	n.mu.Unlock()
-
-	filtered := reqs[:0]
-	var urlRe *regexp.Regexp
-	if pattern := strings.TrimSpace(str(args, "url_regex")); pattern != "" {
-		if re, err := regexp.Compile(pattern); err == nil {
-			urlRe = re
-		}
-	}
-	contains := strings.ToLower(strings.TrimSpace(str(args, "url_contains")))
-	method := strings.ToUpper(strings.TrimSpace(str(args, "method")))
-	statusMin := integer(args, "status_min")
-	typeFilter := strings.ToUpper(strings.TrimSpace(str(args, "type")))
-	for _, r := range reqs {
-		if urlRe != nil && !urlRe.MatchString(r.URL) {
-			continue
-		}
-		if contains != "" && !strings.Contains(strings.ToLower(r.URL), contains) {
-			continue
-		}
-		if method != "" && strings.ToUpper(r.Method) != method {
-			continue
-		}
-		if typeFilter != "" && strings.ToUpper(r.ResourceType) != typeFilter {
-			continue
-		}
-		if statusMin > 0 && r.Status < statusMin {
-			continue
-		}
-		if onlyFailed, _ := args["only_failed"].(bool); onlyFailed && !r.Failed {
-			continue
-		}
-		filtered = append(filtered, r)
-	}
-	sortBy := strings.ToLower(strings.TrimSpace(str(args, "sort_by")))
-	desc := strings.EqualFold(strings.TrimSpace(str(args, "order")), "desc")
-	sort.SliceStable(filtered, func(i, j int) bool {
-		less := false
-		switch sortBy {
-		case "size":
-			less = filtered[i].EncodedBytes < filtered[j].EncodedBytes
-		case "status":
-			less = filtered[i].Status < filtered[j].Status
-		case "duration":
-			less = filtered[i].duration() < filtered[j].duration()
-		case "url":
-			less = filtered[i].URL < filtered[j].URL
-		default: // time
-			less = filtered[i].StartedAt.Before(filtered[j].StartedAt)
-		}
-		if desc {
-			return !less
-		}
-		return less
-	})
-	total := len(filtered)
-	offset := integer(args, "offset")
-	if offset < 0 {
-		offset = 0
-	}
-	limit := integer(args, "limit")
-	if limit < 1 || limit > 500 {
-		limit = 100
-	}
-	if offset > total {
-		offset = total
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	items := []any{}
-	for _, r := range filtered[offset:end] {
-		items = append(items, r.summary())
-	}
-	return map[string]any{"ok": true, "total": total, "offset": offset, "limit": limit,
-		"items": items, "next_cursor": n.cursor,
-		"note": "表由 CDP Network.* 事件累积，按连接隔离；netlog 文件另行落盘"}, nil
-}
-
-func (n *NetworkTool) get(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
 	id := strings.TrimSpace(str(args, "request_id"))
 	if id == "" {
 		return map[string]any{"ok": false, "error": "request_id 必填（从 list/search 获取）"}, nil
 	}
-	n.mu.Lock()
-	req, ok := n.requests[id]
-	var snapshot netRequest
-	if ok {
-		snapshot = *req
+	// Pull any new events first so a just-finished request is visible.
+	if conn := svc.current(); conn != nil {
+		n.collect(ctx, conn, store, n.session)
 	}
-	n.mu.Unlock()
-	if !ok {
-		return map[string]any{"ok": false, "error": "未找到该 request_id，先跑 action=list 采集"}, nil
+	store.Flush(2 * time.Second)
+	rec, err := store.Get(ctx, id)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "未找到该 request_id: " + err.Error()}, nil
 	}
-	out := map[string]any{"ok": true, "request": snapshot.detail()}
-	includeBody, _ := args["include_body"].(bool)
-	includePost, _ := args["include_post_data"].(bool)
-	if includeBody {
+	out := map[string]any{"ok": true, "request": recordDetail(rec)}
+	includeBody := boolArg(args, "include_body")
+	if includeBody && len(rec.Body) == 0 {
 		if body, err := n.fetchResponseBody(ctx, svc, id); err == nil {
-			out["response_body"] = body
+			rec.Body = []byte(body)
+			store.Enqueue(rec) // cache the body in SQLite for later searches
 		} else {
 			out["response_body_error"] = err.Error()
 		}
 	}
-	if includePost {
+	if includeBody {
+		out["response_body"] = string(rec.Body)
+	}
+	if boolArg(args, "include_post_data") && rec.PostData == "" {
 		if data, err := n.fetchPostData(ctx, svc, id); err == nil {
+			rec.PostData = data
+			store.Enqueue(rec)
 			out["post_data"] = data
 		} else {
 			out["post_data_error"] = err.Error()
@@ -335,9 +283,7 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, args map[string]any
 	return out, nil
 }
 
-// search matches a pattern against url, request payload and response payload.
-// Payload search is opt-in because each hit costs a CDP round-trip.
-func (n *NetworkTool) search(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
 	pattern := str(args, "pattern")
 	if pattern == "" {
 		return map[string]any{"ok": false, "error": "pattern 必填"}, nil
@@ -346,76 +292,31 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, args map[string]
 	if scope == "" {
 		scope = "url"
 	}
-	useRegex, _ := args["regex"].(bool)
-	var re *regexp.Regexp
-	if useRegex {
-		compiled, err := regexp.Compile(pattern)
-		if err != nil {
-			return map[string]any{"ok": false, "error": "正则无效: " + err.Error()}, nil
-		}
-		re = compiled
+	switch scope {
+	case "url", "request", "response", "all":
+	default:
+		return map[string]any{"ok": false, "error": "scope 只能是 url/request/response/all"}, nil
 	}
-	matches := func(text string) bool {
-		if re != nil {
-			return re.MatchString(text)
-		}
-		return strings.Contains(text, pattern)
-	}
-	conn := svc.current()
-	if conn != nil {
-		n.collect(ctx, conn)
-	}
-	n.mu.Lock()
-	reqs := make([]*netRequest, 0, len(n.requests))
-	for _, r := range n.requests {
-		reqs = append(reqs, r)
-	}
-	n.mu.Unlock()
 	limit := integer(args, "limit")
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
-	results := []any{}
-	for _, r := range reqs {
-		if len(results) >= limit {
-			break
-		}
-		hit := false
-		where := []string{}
-		if scope == "url" || scope == "all" {
-			if matches(r.URL) {
-				hit = true
-				where = append(where, "url")
-			}
-		}
-		if scope == "request" || scope == "all" {
-			text := r.PostData
-			if text == "" && scope == "request" {
-				if data, err := n.fetchPostData(ctx, svc, r.ID); err == nil {
-					text = data
-				}
-			}
-			if text != "" && matches(text) {
-				hit = true
-				where = append(where, "request")
-			}
-		}
-		if scope == "response" || scope == "all" {
-			body, err := n.fetchResponseBody(ctx, svc, r.ID)
-			if err == nil && matches(body) {
-				hit = true
-				where = append(where, "response")
-			}
-		}
-		if hit {
-			row := r.summary()
-			row["matched_in"] = where
-			results = append(results, row)
-		}
+	if conn := svc.current(); conn != nil {
+		n.collect(ctx, conn, store, sessionOr(args, n.session))
 	}
-	return map[string]any{"ok": true, "count": len(results), "scope": scope,
-		"regex": useRegex, "items": results,
-		"note": "scope=url|request|response|all；请求/响应包搜索会逐个向运行时取 body，数量受 limit 限制"}, nil
+	store.Flush(2 * time.Second)
+	records, err := store.Search(ctx, sessionOr(args, n.session), pattern, scope,
+		boolArg(args, "regex"), limit)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	items := make([]any, 0, len(records))
+	for i := range records {
+		items = append(items, recordSummary(&records[i]))
+	}
+	return map[string]any{"ok": true, "count": len(items), "scope": scope,
+		"regex": boolArg(args, "regex"), "items": items,
+		"note": "response 搜索只覆盖已缓存响应体的请求；用 get?include_body=true 先缓存"}, nil
 }
 
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {
@@ -424,7 +325,7 @@ func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id st
 		return "", err
 	}
 	body, _ := result["body"].(string)
-	if base64, _ := result["base64Encoded"].(bool); base64 {
+	if b64, _ := result["base64Encoded"].(bool); b64 {
 		return body + " (base64)", nil
 	}
 	return body, nil
@@ -439,40 +340,48 @@ func (n *NetworkTool) fetchPostData(ctx context.Context, svc *Service, id string
 	return data, nil
 }
 
-func (r *netRequest) duration() time.Duration {
-	if r.FinishedAt.IsZero() {
-		return 0
-	}
-	return r.FinishedAt.Sub(r.StartedAt)
+func boolArg(args map[string]any, key string) bool {
+	v, _ := args[key].(bool)
+	return v
 }
 
-func (r *netRequest) summary() map[string]any {
+func sessionOr(args map[string]any, fallback string) string {
+	if s := strings.TrimSpace(str(args, "session_id")); s != "" {
+		return s
+	}
+	return fallback
+}
+
+func recordSummary(r *netdb.Record) map[string]any {
 	row := map[string]any{
-		"request_id": r.ID, "method": r.Method, "url": r.URL,
+		"request_id": r.RequestID, "method": r.Method, "url": r.URL,
 		"type": r.ResourceType, "status": r.Status,
-		"finished": !r.FinishedAt.IsZero(), "failed": r.Failed,
+		"finished": r.FinishedMS > 0, "failed": r.Failed,
 	}
-	if r.EncodedBytes > 0 {
-		row["bytes"] = r.EncodedBytes
+	if r.Bytes > 0 {
+		row["bytes"] = r.Bytes
 	}
-	if d := r.duration(); d > 0 {
-		row["duration_ms"] = d.Milliseconds()
+	if r.DurationMS > 0 {
+		row["duration_ms"] = r.DurationMS
+	}
+	if r.StartedMS > 0 {
+		row["started_ms"] = r.StartedMS
 	}
 	return row
 }
 
-func (r *netRequest) detail() map[string]any {
-	out := r.summary()
+func recordDetail(r *netdb.Record) map[string]any {
+	out := recordSummary(r)
 	if r.StatusText != "" {
 		out["status_text"] = r.StatusText
 	}
 	if r.MimeType != "" {
 		out["mime_type"] = r.MimeType
 	}
-	if len(r.RequestHeaders) > 0 {
+	if r.RequestHeaders != "" {
 		out["request_headers"] = r.RequestHeaders
 	}
-	if len(r.ResponseHeaders) > 0 {
+	if r.ResponseHeaders != "" {
 		out["response_headers"] = r.ResponseHeaders
 	}
 	if r.PostData != "" {

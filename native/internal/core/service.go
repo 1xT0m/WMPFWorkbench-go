@@ -28,6 +28,7 @@ import (
 	"wmpfworkbench/internal/launch"
 	"wmpfworkbench/internal/loginsvc"
 	"wmpfworkbench/internal/netlog"
+	"wmpfworkbench/internal/netdb"
 	"wmpfworkbench/internal/source"
 	"wmpfworkbench/internal/wxapkg"
 )
@@ -430,6 +431,7 @@ type Service struct {
 	breakpoints *BreakpointTool
 	fetch       *FetchTool
 	network     *NetworkTool
+	netDB       *netdb.Store
 }
 
 func New(p app.Paths) *Service {
@@ -478,6 +480,15 @@ func New(p app.Paths) *Service {
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
 	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
+	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
+		svc.netDB = store
+		// Keep seven days of history; cleanup runs in the background.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
+		}()
+	}
 	svc.Listing = launchClient.ClassifyApp
 	svc.Dynamic = dynamic.New(filepath.Join(p.Data, "desktop", "dynamic"), func() dynamic.CDP {
 		session := svc.current()
@@ -503,6 +514,10 @@ func New(p app.Paths) *Service {
 func (s *Service) Close() {
 	if s.fetch != nil {
 		s.fetch.Stop()
+	}
+	if s.netDB != nil {
+		_ = s.netDB.Close()
+		s.netDB = nil
 	}
 	s.mu.Lock()
 	toClose := []*cdp.Session{}
@@ -580,6 +595,16 @@ func integer(args map[string]any, key string) int {
 }
 func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); return b }
 func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
+
+// networkStore returns the SQLite-backed network recorder, if it opened.
+func (s *Service) networkStore() *netdb.Store { return s.netDB }
+
+// activeSessionKey identifies the current bridge connection for record grouping.
+func (s *Service) activeSessionKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeWS
+}
 
 // SelectSession switches the active CDP connection to the specified running
 // session without closing connections owned by other concurrent bridges.

@@ -461,7 +461,7 @@
   },
   {
     "name": "fetch",
-    "description": "请求拦截（CDP Fetch 域）。enable 只暂停匹配 patterns 的请求，不会全局卡住页面；每个被暂停的请求若在 auto_continue_ms（默认 40000）内没有被处理，会自动 continue 放行。list 查看当前挂起的请求；continue 放行（可改 url/method/post_data）；fail 直接失败；fulfill 返回伪造响应（status/headers/body）；disable 关闭并释放所有挂起请求。\n注意：微信 wx.request 默认 60s 超时，自动放行时间必须小于它；只拦截需要的 URL，避免影响首屏请求。",
+    "description": "请求拦截（CDP Fetch 域）。enable 只暂停匹配 patterns 的请求，不会全局卡住页面；每个被暂停的请求若在 auto_continue_ms（默认 40000）内没有被处理，会自动 continue 放行。list 查看当前挂起的请求；continue 放行（可改 url/method/post_data）；fail 直接失败；fulfill 返回伪造响应（status/headers/body）；disable 关闭并释放所有挂起请求。\n注意：微信 wx.request 默认 60s 超时，自动放行时间必须小于它；只拦截需要的 URL，避免影响首屏请求。拦截不落库，需要记录请配合 network 工具查询。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -543,7 +543,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询（基于 CDP Network 事件，按连接累积到内存表）。list 支持 url_regex / url_contains / method / status_min / type / only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看单个请求详情（可选 include_body 取响应体、include_post_data 取请求体）；search 支持 scope=url|request|response|all 搜索，regex=true 时按正则匹配；clear 清空。\n记录存内存，不落盘；需要落盘用 netlog（XWeb.NetLogStart 写 <wmpf_root>/log/net-export）。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL 模式，保留 7 天）。list 支持 url_regex / url_contains / method / status_min / type / only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看单个请求详情（include_body 取响应体并缓存到库、include_post_data 取请求体）；search 支持 scope=url|request|response|all，regex=true 按正则匹配；clear 清空当前会话记录。\n写入走批量队列，队列满会丢弃并计入 dropped 字段，不会阻塞调试链路。响应体只在 get?include_body=true 时抓取并缓存，因此 response 搜索只覆盖已缓存的请求。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
