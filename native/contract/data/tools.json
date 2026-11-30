@@ -635,7 +635,7 @@
   },
   {
     "name": "export_mini_program",
-    "description": "提交一个任意小程序包导出任务（异步，立即返回 task_id，不会阻塞 agent）。\n通过本地授权会话从远程服务按 appid 或 username 下载完整 wxapkg；提交后用 export_status 查询进度与最终结果。\nversion_type: 0 正式(默认)、1 体验、2 开发、999 预览；version 为空取最新。",
+    "description": "提交一个任意小程序包导出任务（异步，立即返回 task_id，不会阻塞 agent）。appid 与 username 二选一必填；version_type: 0 正式(默认)、1 体验、2 开发、999 预览；version 为空取最新；提交后用 export_status 查询进度与最终结果。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -715,7 +715,19 @@
           "description": "数据来源",
           "title": "来源"
         }
-      }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "appid"
+          ]
+        },
+        {
+          "required": [
+            "username"
+          ]
+        }
+      ]
     }
   },
   {
@@ -769,7 +781,7 @@
   },
   {
     "name": "cloud_capture.replay",
-    "description": "使用显式参数重放一次云函数调用。",
+    "description": "使用显式参数重放一次云函数调用；name（云函数名）必填，data 为参数对象。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -784,12 +796,15 @@
           "default": "{}",
           "title": "参数对象"
         }
-      }
+      },
+      "required": [
+        "name"
+      ]
     }
   },
   {
     "name": "userscript.add",
-    "description": "新增持久 Userscript；目标 setup 后按 AppID 自动注入。",
+    "description": "新增持久 Userscript；目标 setup 后按 AppID 自动注入。name 与 source 必填，match 为 AppID 数组，runAt 默认 document_start。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -829,7 +844,11 @@
           "default": "page",
           "title": "注入目标"
         }
-      }
+      },
+      "required": [
+        "name",
+        "source"
+      ]
     }
   },
   {
@@ -842,7 +861,7 @@
   },
   {
     "name": "userscript.remove",
-    "description": "删除指定 Userscript。",
+    "description": "删除指定 Userscript；id 必填。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -851,12 +870,15 @@
           "description": "脚本或规则标识",
           "title": "标识"
         }
-      }
+      },
+      "required": [
+        "id"
+      ]
     }
   },
   {
     "name": "userscript.enable",
-    "description": "启用指定 Userscript。",
+    "description": "启用指定 Userscript；id 必填。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -865,12 +887,15 @@
           "description": "脚本或规则标识",
           "title": "标识"
         }
-      }
+      },
+      "required": [
+        "id"
+      ]
     }
   },
   {
     "name": "userscript.disable",
-    "description": "停用指定 Userscript。",
+    "description": "停用指定 Userscript；id 必填。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -879,7 +904,10 @@
           "description": "脚本或规则标识",
           "title": "标识"
         }
-      }
+      },
+      "required": [
+        "id"
+      ]
     }
   },
   {
@@ -937,7 +965,7 @@
   },
   {
     "name": "wxapi.replay",
-    "description": "重放一次 wx API 调用。",
+    "description": "重放一次 wx API 调用；api 必填（如 wx.request），data 为参数对象，name 仅用于定位捕获记录。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -958,7 +986,10 @@
           "default": "{}",
           "title": "参数对象"
         }
-      }
+      },
+      "required": [
+        "api"
+      ]
     }
   },
   {
@@ -971,7 +1002,7 @@
   },
   {
     "name": "route.navigate",
-    "description": "使用 reLaunch → switchTab → redirectTo → navigateTo 安全回退链导航。",
+    "description": "使用 reLaunch → switchTab → redirectTo → navigateTo 安全回退链导航；path 必填，method 可指定导航方式。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -986,7 +1017,10 @@
           "default": "",
           "title": "方法"
         }
-      }
+      },
+      "required": [
+        "path"
+      ]
     }
   },
   {
