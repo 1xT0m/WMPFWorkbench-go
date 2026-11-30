@@ -298,15 +298,39 @@ func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string
 func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[string]any) (any, error) {
 	objectID := strings.TrimSpace(str(args, "object_id"))
 	if objectID == "" {
-		// Fall back to the first scope of the last paused frame.
+		// Prefer the local scope (real variables) over the script scope, which
+		// only exposes __filename.
 		t.mu.Lock()
 		frames := t.lastFrames
 		t.mu.Unlock()
 		if len(frames) > 0 {
 			if frame, ok := frames[0].(map[string]any); ok {
-				if scopes, ok := frame["scopes"].([]any); ok && len(scopes) > 0 {
-					if scope, ok := scopes[0].(map[string]any); ok {
-						objectID, _ = scope["object_id"].(string)
+				if scopes, ok := frame["scopes"].([]any); ok {
+					fallback := ""
+					for _, item := range scopes {
+						scope, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						id, _ := scope["object_id"].(string)
+						if id == "" {
+							continue
+						}
+						switch scope["type"] {
+						case "local":
+							objectID = id
+						case "script", "global":
+						default:
+							if fallback == "" {
+								fallback = id
+							}
+						}
+						if objectID != "" {
+							break
+						}
+					}
+					if objectID == "" {
+						objectID = fallback
 					}
 				}
 			}
@@ -343,13 +367,20 @@ func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[str
 
 func (t *BreakpointTool) resume(ctx context.Context, svc *Service) (any, error) {
 	_, err := sendDebugger(ctx, svc, "Debugger.resume", nil)
-	if err != nil {
-		return map[string]any{"ok": false, "error": err.Error()}, nil
-	}
 	t.mu.Lock()
+	was := t.paused
 	t.paused = false
 	t.mu.Unlock()
-	return map[string]any{"ok": true, "resumed": true}, nil
+	if err != nil {
+		// Not being paused is a success from the caller's point of view: the
+		// runtime is running either way.
+		if strings.Contains(err.Error(), "while paused") {
+			return map[string]any{"ok": true, "resumed": false,
+				"note": "运行时未处于暂停状态，无需恢复"}, nil
+		}
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	return map[string]any{"ok": true, "resumed": true, "was_paused": was}, nil
 }
 
 func (t *BreakpointTool) list() map[string]any {

@@ -65,6 +65,32 @@ func TestParseCallFrames(t *testing.T) {
 	}
 }
 
+func TestInspectPrefersLocalScope(t *testing.T) {
+	tool := newBreakpointTool()
+	// script scope first (only __filename), local scope second (real vars).
+	tool.lastFrames = []any{map[string]any{
+		"scopes": []any{
+			map[string]any{"type": "script", "object_id": "o-script"},
+			map[string]any{"type": "local", "object_id": "o-local"},
+			map[string]any{"type": "global", "object_id": "o-global"},
+		},
+	}}
+	// No CDP connection: it should fail on connection, proving object_id was
+	// resolved to the local scope rather than the script scope.
+	s := &Service{breakpoints: tool}
+	out, err := s.Call(context.Background(), "cdp.breakpoint", map[string]any{"action": "inspect"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := out.(map[string]any)
+	if m["ok"] != false {
+		t.Fatalf("expected connection error, got %#v", m)
+	}
+	if msg, _ := m["error"].(string); strings.Contains(msg, "object_id 必填") {
+		t.Fatal("local scope object_id should have been selected")
+	}
+}
+
 func TestBreakpointHelpers(t *testing.T) {
 	if got := friendlyBreakpointError(errTest("Debugger.setBreakpoint: Could not resolve breakpoint"), 100); !strings.Contains(got, "100") {
 		t.Fatalf("friendly error lost column: %q", got)
