@@ -240,6 +240,66 @@ func TestNetDBLargeBodyGoesToFile(t *testing.T) {
 	}
 }
 
+func TestParsePattern(t *testing.T) {
+	cases := []struct {
+		in     string
+		terms  int
+		op     string
+	}{
+		{"login", 1, "and"},
+		{"token AND user", 2, "and"},
+		{"a OR b", 2, "or"},
+		{"a AND b OR c", 2, "or"},
+		{"(a AND b)", 2, "and"},
+		{"sand", 1, "and"},
+	}
+	for _, c := range cases {
+		terms, op, err := netdb.ParsePattern(c.in)
+		if err != nil {
+			t.Fatalf("%q: %v", c.in, err)
+		}
+		if len(terms) != c.terms || op != c.op {
+			t.Fatalf("%q => terms=%v op=%q", c.in, terms, op)
+		}
+	}
+	if _, _, err := netdb.ParsePattern("  "); err == nil {
+		t.Fatal("empty pattern should error")
+	}
+}
+
+func TestNetDBSearchAndOr(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, r := range []*netdb.Record{
+		{RequestID: "1", SessionID: "s", AppID: "wxA", URL: "https://api/login", StartedMS: 1},
+		{RequestID: "2", SessionID: "s", AppID: "wxA", URL: "https://api/token", StartedMS: 2},
+		{RequestID: "3", SessionID: "s", AppID: "wxA", URL: "https://other/thing", StartedMS: 3},
+	} {
+		store.Enqueue(r)
+	}
+	store.Flush(2 * time.Second)
+	ctx := context.Background()
+
+	// AND requires both terms.
+	andHits, err := store.Search(ctx, "", "wxA", "api AND login", "url", false, 10)
+	if err != nil || len(andHits) != 1 || andHits[0].RequestID != "1" {
+		t.Fatalf("AND search wrong: %v %v", andHits, err)
+	}
+	// OR accepts either term.
+	orHits, err := store.Search(ctx, "", "wxA", "login OR token", "url", false, 10)
+	if err != nil || len(orHits) != 2 {
+		t.Fatalf("OR search wrong: %v %v", orHits, err)
+	}
+	// Regex AND.
+	reHits, err := store.Search(ctx, "", "wxA", `api AND (login|token)`, "url", true, 10)
+	if err != nil || len(reHits) != 2 {
+		t.Fatalf("regex AND wrong: %v %v", reHits, err)
+	}
+}
+
 func TestNetDBEnqueueDropsWhenFull(t *testing.T) {
 	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
 	if err != nil {

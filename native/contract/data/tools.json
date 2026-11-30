@@ -543,7 +543,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 的完整生命周期，请求包与响应包对称存储（未响应时响应侧为空）。按 appid + session_id 分类，两者都可过滤。\nlist：分页列表（total/offset/limit/items），支持 url_regex/url_contains、method/status_min/type/only_failed，sort_by=time|size|status|duration|url、order=asc|desc，limit 1..1000；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 时返回响应包预览（文本给文本片段，二进制给 hex 头尾）；\nbody：读取某一侧内容。不传参数时给二进制 hex 头尾（前/后 128 字节，不足给全部）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4 等；传 offset+length 按字节读任意中间片段（二进制/文本通用）；传 lines=[起,止]+pretty 按行读文本（pretty 先格式化 JSON）；\nsearch：scope=url|request|response|all，regex=true 正则；非正则在 SQLite 内完成，不把大 body 拷进内存；\ndelete：按 request_id 删单条；clear：按 appid（可选 session_id）批量删。\n存储策略：body ≤2MB 存库内 BLOB，>2MB 存 data/desktop/bodies/ 文件并记录路径；>8MB 截断并标记 truncated。请求体优先用 postDataEntries(base64) 还原二进制，取不到时退化为 postData 文本。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 的完整生命周期，请求包与响应包对称存储（未响应时响应侧为空）。按 appid + session_id 分类，两者都可过滤。\nlist：分页列表（total/offset/limit/items），支持 url_regex/url_contains、method/status_min/type/only_failed，sort_by=time|size|status|duration|url、order=asc|desc，limit 1..1000；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 时返回响应包预览（文本给文本片段，二进制给 hex 头尾）；\nbody：读取某一侧内容。不传参数时给二进制 hex 头尾（前/后 128 字节，不足给全部）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4 等；传 offset+length 按字节读任意中间片段（二进制/文本通用）；传 lines=[起,止]+pretty 按行读文本（pretty 先格式化 JSON）；\nsearch：scope=url|request|response|all，pattern 支持 AND/OR，regex=true 时按正则；非正则在 SQLite 内完成，不把大 body 拷进内存；\ndelete：按 request_id 删单条；clear：按 appid（可选 session_id）批量删。\n存储策略：body ≤2MB 存库内 BLOB，>2MB 存 data/desktop/bodies/ 文件并记录路径；>8MB 截断并标记 truncated。请求体优先用 postDataEntries(base64) 还原二进制，取不到时退化为 postData 文本。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -640,7 +640,7 @@
         "pattern": {
           "type": "string",
           "title": "搜索内容",
-          "description": "search 用"
+          "description": "search 用：关键词；支持大写 AND / OR 组合，如 \"login AND token\"、\"login OR token\"；regex=true 时每个词是正则"
         },
         "regex": {
           "type": "boolean",

@@ -262,6 +262,9 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 		appid = n.appid
 	}
 	n.collect(ctx, conn, store, session)
+	// Writes are batched; wait for the queue to drain so a just-captured
+	// request is visible in this same call.
+	store.Flush(2 * time.Second)
 	q := netdb.Query{
 		SessionID:   session,
 		AppID:       appid,

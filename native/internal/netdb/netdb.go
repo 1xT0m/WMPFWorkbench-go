@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -104,6 +105,7 @@ type Store struct {
 	write     *sql.DB
 	read      *sql.DB
 	ch        chan *Record
+	flushCh   chan chan struct{}
 	done      chan struct{}
 	once      sync.Once
 	wg        sync.WaitGroup
@@ -154,7 +156,7 @@ func Open(path string) (*Store, error) {
 	bodiesDir := filepath.Join(filepath.Dir(path), "bodies")
 	_ = os.MkdirAll(bodiesDir, 0o755)
 	s := &Store{write: write, read: read, ch: make(chan *Record, 4096),
-		done: make(chan struct{}), bodiesDir: bodiesDir}
+		flushCh: make(chan chan struct{}, 1), done: make(chan struct{}), bodiesDir: bodiesDir}
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
@@ -224,6 +226,19 @@ func (s *Store) loop() {
 			}
 		case <-ticker.C:
 			flush()
+		case ack := <-s.flushCh:
+			// Drain anything still queued so the caller sees its own writes.
+			drained := false
+			for !drained {
+				select {
+				case r := <-s.ch:
+					merge(pending, r)
+				default:
+					drained = true
+				}
+			}
+			flush()
+			close(ack)
 		case <-s.done:
 			for {
 				select {
@@ -400,15 +415,23 @@ func boolInt(v bool) int {
 	return 0
 }
 
-// Flush waits briefly for queued records to be written (used by tests and Close).
+// Flush synchronously drains queued records to disk. It waits for the writer
+// to acknowledge, so a caller can read back its own writes immediately.
 func (s *Store) Flush(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if len(s.ch) == 0 {
-			time.Sleep(150 * time.Millisecond) // let the ticker fire one last batch
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	ack := make(chan struct{})
+	select {
+	case s.flushCh <- ack:
+	case <-time.After(timeout):
+		return
+	}
+	select {
+	case <-ack:
+	case <-time.After(timeout):
 	}
 }
 
@@ -608,22 +631,36 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		limit = 20
 	}
 
+	// Split "a AND b" / "a OR b" into terms. A bare pattern is a single term.
+	terms, op, err := ParsePattern(pattern)
+	if err != nil {
+		return nil, err
+	}
+	joiner := " AND "
+	if op == "or" {
+		joiner = " OR "
+	}
+
 	if !useRegex {
-		like := "%" + pattern + "%"
-		switch scope {
-		case "request":
-			base = append(base, "post_data LIKE ?")
-			args = append(args, like)
-		case "response":
-			base = append(base, "CAST(body AS TEXT) LIKE ?")
-			args = append(args, like)
-		case "all":
-			base = append(base, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
-			args = append(args, like, like, like)
-		default: // url
-			base = append(base, "url LIKE ?")
-			args = append(args, like)
+		conds := make([]string, 0, len(terms))
+		for _, term := range terms {
+			like := "%" + term + "%"
+			switch scope {
+			case "request":
+				conds = append(conds, "post_data LIKE ?")
+				args = append(args, like)
+			case "response":
+				conds = append(conds, "CAST(body AS TEXT) LIKE ?")
+				args = append(args, like)
+			case "all":
+				conds = append(conds, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+				args = append(args, like, like, like)
+			default: // url
+				conds = append(conds, "url LIKE ?")
+				args = append(args, like)
+			}
 		}
+		base = append(base, "("+strings.Join(conds, joiner)+")")
 		query := "SELECT " + summaryColumns + " FROM requests WHERE " +
 			strings.Join(base, " AND ") + " ORDER BY started_ms DESC LIMIT ?"
 		args = append(args, limit)
@@ -648,9 +685,13 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 	default:
 		column = "url"
 	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, err
+	compiled := make([]*regexp.Regexp, 0, len(terms))
+	for _, term := range terms {
+		re, err := regexp.Compile(term)
+		if err != nil {
+			return nil, err
+		}
+		compiled = append(compiled, re)
 	}
 	rows, err := s.read.QueryContext(ctx,
 		"SELECT request_id, "+column+" FROM requests WHERE "+strings.Join(base, " AND ")+
@@ -664,7 +705,20 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		if err := rows.Scan(&id, &text); err != nil {
 			continue
 		}
-		if re.MatchString(text) {
+		// AND: every term must match; OR: any term matches.
+		matched := op != "or"
+		for _, re := range compiled {
+			if re.MatchString(text) {
+				if op == "or" {
+					matched = true
+					break
+				}
+			} else if op != "or" {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			ids = append(ids, id)
 			if len(ids) >= limit {
 				break
@@ -707,6 +761,80 @@ func scanSummary(rows *sql.Rows) ([]Record, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ParsePattern splits a search string into terms joined by AND or OR.
+// Only uppercase operators are recognised so ordinary lowercase text such as
+// "sand" is not split. Mixed expressions use AND groups joined by OR:
+// "a AND b OR c" becomes ["(a AND b)", "c"] with op "or".
+func ParsePattern(pattern string) (terms []string, op string, err error) {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return nil, "", errors.New("pattern 不能为空")
+	}
+	trimmed = strings.TrimSpace(strings.Trim(trimmed, "()"))
+
+	// Mixed: split on OR first, keep AND groups intact.
+	if strings.Contains(trimmed, " OR ") {
+		groups := splitTopLevel(trimmed, " OR ")
+		out := make([]string, 0, len(groups))
+		for _, g := range groups {
+			g = strings.TrimSpace(strings.Trim(g, "()"))
+			if g == "" {
+				continue
+			}
+			out = append(out, g)
+		}
+		if len(out) > 1 {
+			return out, "or", nil
+		}
+		trimmed = out[0]
+	}
+	if strings.Contains(trimmed, " AND ") {
+		parts := splitTopLevel(trimmed, " AND ")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(strings.Trim(p, "()"))
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		if len(out) > 1 {
+			return out, "and", nil
+		}
+	}
+	return []string{trimmed}, "and", nil
+}
+
+// splitTopLevel splits on sep while ignoring separators inside quotes.
+func splitTopLevel(text, sep string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := rune(0)
+	for i := 0; i < len(text); i++ {
+		ch := rune(text[i])
+		if inQuote != 0 {
+			cur.WriteByte(text[i])
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			inQuote = ch
+			cur.WriteByte(text[i])
+			continue
+		}
+		if strings.HasPrefix(text[i:], sep) {
+			out = append(out, cur.String())
+			cur.Reset()
+			i += len(sep) - 1
+			continue
+		}
+		cur.WriteByte(text[i])
+	}
+	out = append(out, cur.String())
+	return out
 }
 
 // Delete removes one request by id.
