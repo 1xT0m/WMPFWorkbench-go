@@ -1362,25 +1362,33 @@ window.addEventListener('resize', updateNavLabels);
 window.addEventListener('DOMContentLoaded', bootstrap);
 
 // 初始化搜索来源：微信（可选 sidecar）/ 应用宝 / 离线
-(async function initSearchSources(){
-  const sel = $('searchSource');
-  if (!sel) return;
-  let caps = null;
-  try { caps = await api.SearchCapabilities(); } catch (e) { caps = null; }
-  const sources = (caps && caps.sources) || [
-    {value:'yyb', label:'应用宝'}, {value:'offline', label:'离线'}
-  ];
-  sel.innerHTML = '';
-  for (const src of sources) {
-    if (src.available === false) continue;
-    const opt = document.createElement('option');
-    opt.value = src.value;
-    opt.textContent = src.label;
-    sel.appendChild(opt);
+(function initSearchSources(){
+  const apply = async () => {
+    const sel = $('searchSource');
+    if (!sel) return;
+    let caps = null;
+    try { caps = await api.SearchCapabilities(); } catch (e) { caps = null; }
+    const sources = (caps && caps.sources) || [
+      {value:'yyb', label:'应用宝'}, {value:'offline', label:'离线'}
+    ];
+    const usable = sources.filter(s => s.available !== false);
+    if (!usable.length) return;
+    sel.innerHTML = '';
+    for (const src of usable) {
+      const opt = document.createElement('option');
+      opt.value = src.value;
+      opt.textContent = src.label;
+      sel.appendChild(opt);
+    }
+    const hasWechat = usable.some(s => s.value === 'wechat');
+    sel.value = hasWechat ? 'wechat' : usable[0].value;
+    sel.dataset.ready = '1';
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', apply);
+  } else {
+    apply();
   }
-  // 有微信能力时默认选微信，否则应用宝。
-  const hasWechat = sources.some(s => s.value === 'wechat');
-  sel.value = hasWechat ? 'wechat' : 'yyb';
 })();
 </script>
 <script src="./js/dynamic/common.js"></script>

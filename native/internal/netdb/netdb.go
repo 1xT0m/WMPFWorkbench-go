@@ -329,7 +329,25 @@ func merge(pending map[string]*Record, r *Record) {
 	}
 }
 
+// preparedBody is the result of deciding inline-vs-file for one payload.
+type preparedBody struct {
+	blob      []byte
+	file      string
+	size      int64
+	truncated bool
+}
+
 func (s *Store) flush(pending map[string]*Record) {
+	// Externalise large payloads BEFORE opening the transaction: writing a
+	// multi-megabyte file while holding the write lock would stall every other
+	// queued record.
+	prepared := make(map[string][2]preparedBody, len(pending))
+	for id, r := range pending {
+		prepared[id] = [2]preparedBody{
+			prepareBodyValue(r.RequestID, "req", r.ReqBody, r.ReqTruncated, s.bodiesDir),
+			prepareBodyValue(r.RequestID, "resp", r.Body, r.BodyTruncated, s.bodiesDir),
+		}
+	}
 	tx, err := s.write.Begin()
 	if err != nil {
 		s.dropped.Add(uint64(len(pending)))
@@ -362,8 +380,9 @@ func (s *Store) flush(pending map[string]*Record) {
 	}
 	count := 0
 	for _, r := range pending {
-		reqBlob, reqFile, reqSize, reqTrunc := s.prepareBody(r.RequestID, "req", r.ReqBody, r.ReqTruncated)
-		respBlob, respFile, respSize, respTrunc := s.prepareBody(r.RequestID, "resp", r.Body, r.BodyTruncated)
+		pb := prepared[r.RequestID]
+		reqBlob, reqFile, reqSize, reqTrunc := pb[0].blob, pb[0].file, pb[0].size, pb[0].truncated
+		respBlob, respFile, respSize, respTrunc := pb[1].blob, pb[1].file, pb[1].size, pb[1].truncated
 		if _, err := stmt.Exec(
 			r.RequestID, r.SessionID, r.AppID, r.URL, r.Method, r.ResourceType, r.Status, r.StatusText,
 			r.MimeType, r.StartedMS, r.FinishedMS, r.DurationMS, r.Bytes, boolInt(r.Failed),
@@ -388,23 +407,23 @@ func (s *Store) flush(pending map[string]*Record) {
 const maxInlineBody = 2 << 20 // 2MB
 
 // prepareBody decides between an inline BLOB and an external file.
-func (s *Store) prepareBody(id, side string, data []byte, truncated bool) (blob []byte, file string, size int64, outTruncated bool) {
+func prepareBodyValue(id, side string, data []byte, truncated bool, bodiesDir string) preparedBody {
 	if len(data) == 0 {
-		return nil, "", 0, truncated
+		return preparedBody{truncated: truncated}
 	}
-	size = int64(len(data))
+	size := int64(len(data))
 	if len(data) <= maxInlineBody {
-		return data, "", size, truncated
+		return preparedBody{blob: data, size: size, truncated: truncated}
 	}
-	if s.bodiesDir == "" {
+	if bodiesDir == "" {
 		// No body directory: keep the head so the record is still useful.
-		return data[:maxInlineBody], "", size, true
+		return preparedBody{blob: data[:maxInlineBody], size: size, truncated: true}
 	}
-	path := filepath.Join(s.bodiesDir, id+"."+side)
+	path := filepath.Join(bodiesDir, id+"."+side)
 	if err := writeFileAtomic(path, data); err != nil {
-		return data[:maxInlineBody], "", size, true
+		return preparedBody{blob: data[:maxInlineBody], size: size, truncated: true}
 	}
-	return nil, path, size, truncated
+	return preparedBody{file: path, size: size, truncated: truncated}
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -1050,11 +1069,60 @@ func (s *Store) Clear(ctx context.Context, appid, session string) (int64, error)
 	return res.RowsAffected()
 }
 
-// Cleanup deletes records older than the cutoff.
+// Cleanup deletes records older than the cutoff and removes body files that no
+// longer belong to any record.
 func (s *Store) Cleanup(ctx context.Context, olderThan time.Time) error {
-	_, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE started_ms < ?",
-		olderThan.UnixMilli())
-	return err
+	if _, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE started_ms < ?",
+		olderThan.UnixMilli()); err != nil {
+		return err
+	}
+	s.removeOrphanBodies(ctx)
+	return nil
+}
+
+// removeOrphanBodies deletes files under bodiesDir that the database no longer
+// references, so deleting records also reclaims their payloads.
+func (s *Store) removeOrphanBodies(ctx context.Context) {
+	if s.bodiesDir == "" {
+		return
+	}
+	alive := map[string]bool{}
+	rows, err := s.read.QueryContext(ctx,
+		"SELECT body_file, req_file FROM requests WHERE body_file <> '' OR req_file <> ''")
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var bodyFile, reqFile sql.NullString
+		if err := rows.Scan(&bodyFile, &reqFile); err != nil {
+			continue
+		}
+		if bodyFile.Valid && bodyFile.String != "" {
+			alive[filepath.Clean(bodyFile.String)] = true
+		}
+		if reqFile.Valid && reqFile.String != "" {
+			alive[filepath.Clean(reqFile.String)] = true
+		}
+	}
+	rows.Close()
+
+	entries, err := os.ReadDir(s.bodiesDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".tmp") {
+			continue // an in-flight write
+		}
+		path := filepath.Clean(filepath.Join(s.bodiesDir, name))
+		if !alive[path] {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 // HeadersJSON marshals a header map for storage.
