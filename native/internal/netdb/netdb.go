@@ -23,6 +23,7 @@ import (
 type Record struct {
 	RequestID       string `json:"request_id"`
 	SessionID       string `json:"session_id"`
+	AppID           string `json:"appid"`
 	URL             string `json:"url"`
 	Method          string `json:"method"`
 	ResourceType    string `json:"type"`
@@ -45,6 +46,7 @@ const schemaSQL = `
 CREATE TABLE IF NOT EXISTS requests (
   request_id       TEXT PRIMARY KEY,
   session_id       TEXT NOT NULL,
+  appid            TEXT NOT NULL DEFAULT '',
   url              TEXT NOT NULL,
   method           TEXT,
   resource_type    TEXT,
@@ -63,6 +65,7 @@ CREATE TABLE IF NOT EXISTS requests (
   body             BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_req_started ON requests(session_id, started_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_req_appid_started ON requests(appid, started_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_req_url     ON requests(session_id, url);
 CREATE INDEX IF NOT EXISTS idx_req_status  ON requests(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_req_method  ON requests(session_id, method);
@@ -102,6 +105,8 @@ func Open(path string) (*Store, error) {
 		_ = read.Close()
 		return nil, err
 	}
+	// Older databases predate the appid column; add it without losing data.
+	_, _ = write.ExecContext(ctx, "ALTER TABLE requests ADD COLUMN appid TEXT NOT NULL DEFAULT ''")
 	s := &Store{write: write, read: read, ch: make(chan *Record, 4096), done: make(chan struct{})}
 	s.wg.Add(1)
 	go s.loop()
@@ -252,11 +257,12 @@ func (s *Store) flush(pending map[string]*Record) {
 		return
 	}
 	stmt, err := tx.Prepare(`INSERT INTO requests(
-		request_id, session_id, url, method, resource_type, status, status_text,
+		request_id, session_id, appid, url, method, resource_type, status, status_text,
 		mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
 		post_data, request_headers, response_headers, body
-	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(request_id) DO UPDATE SET
+		appid=excluded.appid,
 		url=excluded.url, method=excluded.method, resource_type=excluded.resource_type,
 		status=excluded.status, status_text=excluded.status_text, mime_type=excluded.mime_type,
 		started_ms=excluded.started_ms, finished_ms=excluded.finished_ms,
@@ -272,7 +278,7 @@ func (s *Store) flush(pending map[string]*Record) {
 	count := 0
 	for _, r := range pending {
 		if _, err := stmt.Exec(
-			r.RequestID, r.SessionID, r.URL, r.Method, r.ResourceType, r.Status, r.StatusText,
+			r.RequestID, r.SessionID, r.AppID, r.URL, r.Method, r.ResourceType, r.Status, r.StatusText,
 			r.MimeType, r.StartedMS, r.FinishedMS, r.DurationMS, r.Bytes, boolInt(r.Failed),
 			r.ErrorText, r.PostData, r.RequestHeaders, r.ResponseHeaders, r.Body,
 		); err != nil {
@@ -327,6 +333,7 @@ func (s *Store) Close() error {
 // Query describes a list request.
 type Query struct {
 	SessionID   string
+	AppID       string
 	URLRegex    string
 	URLContains string
 	Method      string
@@ -346,6 +353,10 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 	if q.SessionID != "" {
 		where = append(where, "session_id = ?")
 		args = append(args, q.SessionID)
+	}
+	if q.AppID != "" {
+		where = append(where, "appid = ?")
+		args = append(args, q.AppID)
 	}
 	if q.URLContains != "" {
 		where = append(where, "url LIKE ?")
@@ -420,7 +431,7 @@ func orderClause(sortBy string, desc bool) string {
 	}
 }
 
-const columns = `request_id, session_id, url, method, resource_type, status, status_text,
+const columns = `request_id, session_id, appid, url, method, resource_type, status, status_text,
 	mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
 	post_data, request_headers, response_headers, body`
 
@@ -430,7 +441,7 @@ func scanRecords(rows *sql.Rows) ([]Record, error) {
 		var r Record
 		var failed int
 		var body []byte
-		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.URL, &r.Method, &r.ResourceType,
+		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 			&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 			&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
 			&r.ResponseHeaders, &body); err != nil {
@@ -449,7 +460,7 @@ func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 	var r Record
 	var failed int
 	var body []byte
-	if err := row.Scan(&r.RequestID, &r.SessionID, &r.URL, &r.Method, &r.ResourceType,
+	if err := row.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 		&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 		&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
 		&r.ResponseHeaders, &body); err != nil {
@@ -461,10 +472,21 @@ func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 }
 
 // Search matches a pattern in the URL, request body or response body.
-func (s *Store) Search(ctx context.Context, session, pattern, scope string, useRegex bool, limit int) ([]Record, error) {
+// session/appid narrow the candidate set; an empty value is not applied.
+func (s *Store) Search(ctx context.Context, session, appid, pattern, scope string, useRegex bool, limit int) ([]Record, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	if session != "" {
+		where = append(where, "session_id = ?")
+		args = append(args, session)
+	}
+	if appid != "" {
+		where = append(where, "appid = ?")
+		args = append(args, appid)
+	}
 	rows, err := s.read.QueryContext(ctx,
-		"SELECT "+columns+" FROM requests WHERE session_id = ? ORDER BY started_ms DESC LIMIT 2000",
-		session)
+		"SELECT "+columns+" FROM requests WHERE "+strings.Join(where, " AND ")+
+			" ORDER BY started_ms DESC LIMIT 2000", args...)
 	if err != nil {
 		return nil, err
 	}

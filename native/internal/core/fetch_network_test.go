@@ -83,17 +83,17 @@ func TestNetDBPersistsAndQueries(t *testing.T) {
 		t.Fatalf("only_failed filter wrong: n=%d rows=%v err=%v", n, failed, err)
 	}
 	// Search the request body.
-	hits, err := store.Search(ctx, "s", "token=abc", "request", false, 10)
+	hits, err := store.Search(ctx, "s", "", "token=abc", "request", false, 10)
 	if err != nil || len(hits) != 1 || hits[0].RequestID != "2" {
 		t.Fatalf("request search wrong: %v %v", hits, err)
 	}
 	// Search the response body.
-	bodyHits, err := store.Search(ctx, "s", "error detail", "response", false, 10)
+	bodyHits, err := store.Search(ctx, "s", "", "error detail", "response", false, 10)
 	if err != nil || len(bodyHits) != 1 {
 		t.Fatalf("response search wrong: %v %v", bodyHits, err)
 	}
 	// Regex search over URL.
-	regexHits, err := store.Search(ctx, "s", `api/b$`, "url", true, 10)
+	regexHits, err := store.Search(ctx, "s", "", `api/b$`, "url", true, 10)
 	if err != nil || len(regexHits) != 1 {
 		t.Fatalf("regex search wrong: %v %v", regexHits, err)
 	}
@@ -114,6 +114,35 @@ func TestNetDBPersistsAndQueries(t *testing.T) {
 	_, total, _ = store.List(ctx, netdb.Query{SessionID: "s", Limit: 10})
 	if total != 0 {
 		t.Fatalf("clear left %d rows", total)
+	}
+}
+
+func TestNetDBFiltersByAppID(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.Enqueue(&netdb.Record{RequestID: "a1", SessionID: "s1", AppID: "wxAAA",
+		URL: "https://a/1", Method: "GET", StartedMS: 1})
+	store.Enqueue(&netdb.Record{RequestID: "b1", SessionID: "s2", AppID: "wxBBB",
+		URL: "https://b/1", Method: "GET", StartedMS: 2})
+	store.Flush(2 * time.Second)
+	ctx := context.Background()
+
+	rows, total, err := store.List(ctx, netdb.Query{AppID: "wxAAA", Limit: 10})
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].RequestID != "a1" {
+		t.Fatalf("appid filter wrong: total=%d rows=%v err=%v", total, rows, err)
+	}
+	// appid + session together.
+	rows, total, err = store.List(ctx, netdb.Query{AppID: "wxBBB", SessionID: "s2", Limit: 10})
+	if err != nil || total != 1 || rows[0].RequestID != "b1" {
+		t.Fatalf("appid+session filter wrong: %v %v", rows, err)
+	}
+	// Search narrowed by appid.
+	hits, err := store.Search(ctx, "", "wxBBB", "https://b", "url", false, 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("search by appid wrong: %v %v", hits, err)
 	}
 }
 

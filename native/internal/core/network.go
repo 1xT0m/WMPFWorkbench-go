@@ -21,6 +21,7 @@ type NetworkTool struct {
 	started bool
 	enabled bool
 	session string
+	appid   string
 	active  map[string]*netdb.Record
 }
 
@@ -75,7 +76,7 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return map[string]any{"ok": false, "error": "网络数据库未初始化"}, nil
 	}
 	n.resetFor(conn)
-	n.session = svc.activeSessionKey()
+	n.session, n.appid = svc.activeLaunch()
 	if err := n.ensureEnabled(ctx, svc); err != nil {
 		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
 	}
@@ -130,7 +131,7 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 		var snapshots []*netdb.Record
 		n.mu.Lock()
 		for _, ev := range page.Events {
-			if rec := n.applyLocked(ev, session); rec != nil {
+			if rec := n.applyLocked(ev, session, n.appid); rec != nil {
 				snapshots = append(snapshots, rec)
 			}
 		}
@@ -146,7 +147,7 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 	}
 }
 
-func (n *NetworkTool) applyLocked(ev map[string]any, session string) *netdb.Record {
+func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *netdb.Record {
 	method, _ := ev["method"].(string)
 	params, _ := ev["params"].(map[string]any)
 	if params == nil {
@@ -158,7 +159,7 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session string) *netdb.Reco
 	}
 	rec, ok := n.active[id]
 	if !ok {
-		rec = &netdb.Record{RequestID: id, SessionID: session}
+		rec = &netdb.Record{RequestID: id, SessionID: session, AppID: appid}
 		n.active[id] = rec
 	}
 	now := time.Now().UnixMilli()
@@ -211,9 +212,14 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	if session == "" {
 		session = n.session
 	}
+	appid := str(args, "appid")
+	if appid == "" {
+		appid = n.appid
+	}
 	n.collect(ctx, conn, store, session)
 	q := netdb.Query{
 		SessionID:   session,
+		AppID:       appid,
 		URLRegex:    str(args, "url_regex"),
 		URLContains: str(args, "url_contains"),
 		Method:      str(args, "method"),
@@ -305,7 +311,8 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 		n.collect(ctx, conn, store, sessionOr(args, n.session))
 	}
 	store.Flush(2 * time.Second)
-	records, err := store.Search(ctx, sessionOr(args, n.session), pattern, scope,
+	appid := sessionOr(args, n.appid)
+	records, err := store.Search(ctx, sessionOr(args, n.session), appid, pattern, scope,
 		boolArg(args, "regex"), limit)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil

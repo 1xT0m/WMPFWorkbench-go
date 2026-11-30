@@ -543,7 +543,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL 模式，保留 7 天）。list 支持 url_regex / url_contains / method / status_min / type / only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看单个请求详情（include_body 取响应体并缓存到库、include_post_data 取请求体）；search 支持 scope=url|request|response|all，regex=true 按正则匹配；clear 清空当前会话记录。\n写入走批量队列，队列满会丢弃并计入 dropped 字段，不会阻塞调试链路。响应体只在 get?include_body=true 时抓取并缓存，因此 response 搜索只覆盖已缓存的请求。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL 模式，保留 7 天）。记录按 appid + session_id 分类：appid 区分小程序，session_id 区分每次启动；两者都可显式过滤。\nlist 支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看详情（include_body 取响应体并缓存、include_post_data 取请求体）；search 支持 scope=url|request|response|all，regex=true 正则，同样可限定 appid；clear 清空当前会话。\n写入走批量队列，队列满会丢弃并计入 dropped，不阻塞调试链路。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -655,6 +655,16 @@
             "all"
           ],
           "description": "search 用，默认 url"
+        },
+        "appid": {
+          "type": "string",
+          "title": "小程序 AppID",
+          "description": "按小程序过滤，省略则用当前运行的小程序"
+        },
+        "session_id": {
+          "type": "string",
+          "title": "会话 ID",
+          "description": "按一次启动的会话过滤，省略则用当前会话"
         }
       },
       "required": [

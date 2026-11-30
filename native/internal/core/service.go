@@ -606,6 +606,21 @@ func (s *Service) activeSessionKey() string {
 	return s.activeWS
 }
 
+// activeLaunch returns the running session id and appid for the active bridge.
+// Falls back to the bridge address when no session row matches.
+func (s *Service) activeLaunch() (string, string) {
+	ws := s.activeSessionKey()
+	if s.Runtime == nil {
+		return ws, ""
+	}
+	for _, row := range s.Runtime.Sessions() {
+		if row["cdp_websocket"] == ws {
+			return str(row, "session_id"), str(row, "active_appid")
+		}
+	}
+	return ws, ""
+}
+
 // SelectSession switches the active CDP connection to the specified running
 // session without closing connections owned by other concurrent bridges.
 func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any, error) {
