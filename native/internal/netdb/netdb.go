@@ -102,6 +102,18 @@ CREATE INDEX IF NOT EXISTS idx_req_appid_started ON requests(appid, started_ms D
 CREATE INDEX IF NOT EXISTS idx_req_url     ON requests(session_id, url);
 CREATE INDEX IF NOT EXISTS idx_req_status  ON requests(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_req_method  ON requests(session_id, method);
+CREATE TABLE IF NOT EXISTS ws_frames (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT,
+  url        TEXT,
+  direction  TEXT,
+  opcode     INTEGER,
+  size       INTEGER,
+  payload    BLOB,
+  ts_ms      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ws_req ON ws_frames(request_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_ws_url ON ws_frames(url, ts_ms);
 `
 
 // Store owns two pools over the same file: one for writes, several for reads.
@@ -932,6 +944,83 @@ func (s *Store) MarkIntercepted(ctx context.Context, rec *Record) error {
 		`INSERT INTO requests(request_id, session_id, appid, url, method, started_ms, intercepted)
 		 VALUES(?,?,?,?,?,?,1)`,
 		rec.RequestID, rec.SessionID, rec.AppID, rec.URL, rec.Method, rec.StartedMS)
+	return err
+}
+
+// WSFrame is one WebSocket message in either direction.
+type WSFrame struct {
+	RequestID string `json:"request_id"`
+	URL       string `json:"url"`
+	Direction string `json:"direction"` // sent | received
+	Opcode    int    `json:"opcode"`
+	Size      int    `json:"size"`
+	Payload   []byte `json:"-"`
+	TSMS      int64  `json:"ts_ms"`
+}
+
+// AddWSFrame appends a WebSocket frame, truncating oversized payloads.
+func (s *Store) AddWSFrame(ctx context.Context, f WSFrame) error {
+	payload := f.Payload
+	if len(payload) > 64*1024 {
+		payload = payload[:64*1024]
+		f.Size = len(f.Payload)
+	} else {
+		f.Size = len(payload)
+	}
+	_, err := s.write.ExecContext(ctx,
+		`INSERT INTO ws_frames(request_id, url, direction, opcode, size, payload, ts_ms)
+		 VALUES(?,?,?,?,?,?,?)`,
+		f.RequestID, f.URL, f.Direction, f.Opcode, f.Size, payload, f.TSMS)
+	return err
+}
+
+// ListWSFrames returns the newest frames for a request or URL.
+func (s *Store) ListWSFrames(ctx context.Context, requestID, url string, limit int, includePayload bool) ([]WSFrame, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	if requestID != "" {
+		where = append(where, "request_id = ?")
+		args = append(args, requestID)
+	}
+	if url != "" {
+		where = append(where, "url LIKE ?")
+		args = append(args, "%"+url+"%")
+	}
+	if limit < 1 || limit > 500 {
+		limit = 100
+	}
+	cols := "request_id, url, direction, opcode, size, ts_ms"
+	if includePayload {
+		cols = "request_id, url, direction, opcode, size, payload, ts_ms"
+	}
+	query := "SELECT " + cols + " FROM ws_frames WHERE " + strings.Join(where, " AND ") +
+		" ORDER BY ts_ms DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.read.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WSFrame{}
+	for rows.Next() {
+		var f WSFrame
+		if includePayload {
+			var payload []byte
+			if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &payload, &f.TSMS); err != nil {
+				return nil, err
+			}
+			f.Payload = payload
+		} else if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &f.TSMS); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// CleanupWSFrames trims frames older than the cutoff.
+func (s *Store) CleanupWSFrames(ctx context.Context, olderThan time.Time) error {
+	_, err := s.write.ExecContext(ctx, "DELETE FROM ws_frames WHERE ts_ms < ?", olderThan.UnixMilli())
 	return err
 }
 

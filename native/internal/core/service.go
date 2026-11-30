@@ -487,6 +487,7 @@ func New(p app.Paths) *Service {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
+			_ = store.CleanupWSFrames(ctx, time.Now().Add(-7*24*time.Hour))
 		}()
 	}
 	svc.Listing = launchClient.ClassifyApp

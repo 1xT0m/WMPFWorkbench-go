@@ -35,19 +35,43 @@ func (s *Service) consoleList(ctx context.Context, args map[string]any) (any, er
 		return map[string]any{"ok": false, "code": "read_failed", "error": err.Error()}, nil
 	}
 	messages := []any{}
+	levelFilter := strings.ToLower(strings.TrimSpace(str(args, "level")))
 	for _, ev := range page.Events {
 		params, _ := ev["params"].(map[string]any)
 		if params == nil {
 			continue
 		}
-		messages = append(messages, shapeConsole(params))
+		row := shapeConsole(params)
+		if levelFilter != "" && levelFilter != "all" {
+			level, _ := row["level"].(string)
+			if !matchesLevel(level, levelFilter) {
+				continue
+			}
+		}
+		messages = append(messages, row)
 	}
 	return map[string]any{
 		"ok": true, "count": len(messages), "messages": messages,
+		"level": levelFilter,
 		"next_cursor": page.NextCursor, "cursor": page.NextCursor,
 		"gap": page.Gap, "missed_events": page.MissedEvents,
 		"note": "只返回目标实际发出的 console 调用；用 next_cursor 续读。Runtime 已由桥自动 enable",
 	}, nil
+}
+
+// matchesLevel treats "error" as a superset of assertion and vice versa is not
+// assumed; warn/info/debug are exact. "error" also includes "assert".
+func matchesLevel(level, want string) bool {
+	if level == want {
+		return true
+	}
+	if want == "error" && level == "assert" {
+		return true
+	}
+	if want == "warn" && level == "warning" {
+		return true
+	}
+	return false
 }
 
 // shapeConsole converts a consoleAPICalled payload into a flat record.

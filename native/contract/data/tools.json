@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp.breakpoint",
-    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，可传 source 与 condition，可加 note 备注）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（已暂停则直接返回）；step 步进；inspect 读作用域变量；evaluate 在暂停帧内求值（可调用函数、读闭包）；set_variable 修改暂停帧内的变量；resume 恢复；remove 删除断点；pause_on_exceptions 异常断点；list 列出当前连接的断点（含 note/condition）。\n典型流程：set_by_name(source=脚本源码, note=\"为什么要断\") → hit → inspect/evaluate → set_variable → step → resume。命中判定看 hit_by_breakpoint 或 hit_breakpoints 是否非空（本引擎 reason 可能为 other）。断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
+    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，可传 source、condition、note）；set_by_script 按 scriptId+行列下断点；hit 返回暂停调用栈，并按断点累加 hit_counts（第几次命中）；step 步进；inspect 读作用域变量；evaluate 在暂停帧内求值（可调用函数、读闭包）；set_variable 修改暂停帧变量；snapshot/snapshots 读取暂停快照——hit 时自动把调用栈和前 3 帧局部变量存下来，resume 后仍可回看（CDP objectId 在继续执行后会失效，快照是唯一留存方式）；resume 恢复；remove 删除断点；pause_on_exceptions 异常断点；list 列出断点（含 note/condition/hit_count）。\n典型流程：set_by_name → hit（拿 snapshot_id）→ inspect/evaluate → set_variable → step → resume；事后用 snapshot 回看当时变量。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -350,6 +350,8 @@
             "inspect",
             "evaluate",
             "set_variable",
+            "snapshot",
+            "snapshots",
             "resume",
             "remove",
             "pause_on_exceptions",
@@ -452,6 +454,11 @@
           "type": "string",
           "title": "新值",
           "description": "set_variable 用：数字/布尔/JSON 会按类型写入，其余按字符串"
+        },
+        "snapshot_id": {
+          "type": "string",
+          "title": "快照 ID",
+          "description": "snapshot 用：hit 返回的 snapshot_id，省略则取最新"
         }
       },
       "required": [
@@ -543,7 +550,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；ws：按 request_id 或 url 查 WebSocket 帧（direction/opcode/size，include_payload 取内容，binary 给 hex）；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -556,12 +563,13 @@
             "get",
             "body",
             "diff",
+            "ws",
             "search",
             "delete",
             "clear",
             "config"
           ],
-          "description": "list 分页；get 详情；body 读包内容；diff 对比两条；search 搜索；delete 删单条；clear 批量删；config 缓存策略"
+          "description": "list 分页；get 详情；body 读包内容；diff 对比；ws 看 WebSocket 帧；search 搜索；delete/clear 删除；config 缓存策略"
         },
         "url_regex": {
           "type": "string",
@@ -744,6 +752,11 @@
             "type": "string"
           },
           "description": "config 用：只缓存这些 content-type 子串，空表示全部"
+        },
+        "include_payload": {
+          "type": "boolean",
+          "title": "含帧内容",
+          "description": "ws 用：是否返回帧内容（text 给文本，binary 给 hex）"
         }
       },
       "required": [
@@ -753,7 +766,7 @@
   },
   {
     "name": "console.list",
-    "description": "结构化读取小程序运行时的 console 输出（Runtime.consoleAPICalled）。返回 level、拼好的 text、带类型的 args，以及调用栈。用 next_cursor 续读增量。比 cdp_events 直接读原始事件省去解析步骤。",
+    "description": "结构化读取小程序运行时的 console 输出（Runtime.consoleAPICalled）。返回 level、拼好的 text、带类型的 args、调用栈。用 level 只看某一级别（error 包含 assert）；用 next_cursor 续读增量。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -772,6 +785,20 @@
           "type": "integer",
           "title": "等待毫秒",
           "description": "0..3000，默认 0 立即返回"
+        },
+        "level": {
+          "type": "string",
+          "title": "级别",
+          "enum": [
+            "error",
+            "warn",
+            "log",
+            "info",
+            "debug",
+            "assert",
+            "all"
+          ],
+          "description": "只返回该级别；error 包含 assert，省略返回全部"
         }
       }
     }

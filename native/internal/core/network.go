@@ -30,11 +30,13 @@ type NetworkTool struct {
 	bodyOnce sync.Once
 	caching  atomic.Uint64
 	policy   cachePolicy
+	wsURLs   map[string]string // webSocket requestId -> url
+	wsPending []netdb.WSFrame
 }
 
 func newNetworkTool() *NetworkTool {
 	return &NetworkTool{active: map[string]*netdb.Record{}, bodyCh: make(chan string, 512),
-		policy: defaultCachePolicy()}
+		policy: defaultCachePolicy(), wsURLs: map[string]string{}}
 }
 
 func (n *NetworkTool) resetFor(conn *cdp.Session) {
@@ -106,6 +108,8 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return n.diff(ctx, store, args)
 	case "config":
 		return n.config(args), nil
+	case "ws":
+		return n.ws(ctx, svc, store, args)
 	case "clear":
 		appid := sessionOr(args, n.appid)
 		session := str(args, "session_id")
@@ -142,8 +146,10 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 		n.mu.Unlock()
 		page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{
 			Methods: []string{"Network.requestWillBeSent", "Network.responseReceived",
-				"Network.loadingFinished", "Network.loadingFailed"},
-			Limit: 200, Since: since, WaitMS: 0, MaxBytes: 40000,
+				"Network.loadingFinished", "Network.loadingFailed",
+				"Network.webSocketCreated", "Network.webSocketFrameSent",
+				"Network.webSocketFrameReceived", "Network.webSocketClosed"},
+			Limit: 200, Since: since, WaitMS: 0, MaxBytes: 60000,
 		})
 		if err != nil || len(page.Events) == 0 {
 			if err == nil {
@@ -157,6 +163,11 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 		var snapshots []*netdb.Record
 		n.mu.Lock()
 		for _, ev := range page.Events {
+			method, _ := ev["method"].(string)
+			if strings.HasPrefix(method, "Network.webSocket") {
+				n.handleWS(ev)
+				continue
+			}
 			if rec := n.applyLocked(ev, session, n.appid); rec != nil {
 				snapshots = append(snapshots, rec)
 			}
@@ -167,6 +178,8 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 		for _, rec := range snapshots {
 			store.Enqueue(rec)
 		}
+		// Persist any WebSocket frames captured above (outside the lock).
+		n.flushWS(ctx, store)
 		if !page.HasMore {
 			return
 		}
@@ -655,6 +668,100 @@ func (n *NetworkTool) shouldCacheBodyFor(rec *netdb.Record) bool {
 	policy := n.policy
 	n.mu.Unlock()
 	return policy.allows(rec)
+}
+
+// handleWS turns WebSocket events into pending frames. Caller holds n.mu.
+func (n *NetworkTool) handleWS(ev map[string]any) {
+	method, _ := ev["method"].(string)
+	params, _ := ev["params"].(map[string]any)
+	if params == nil {
+		return
+	}
+	id, _ := params["requestId"].(string)
+	if id == "" {
+		return
+	}
+	switch method {
+	case "Network.webSocketCreated":
+		if url, ok := params["url"].(string); ok {
+			n.wsURLs[id] = url
+		}
+	case "Network.webSocketFrameSent", "Network.webSocketFrameReceived":
+		resp, _ := params["response"].(map[string]any)
+		if resp == nil {
+			return
+		}
+		direction := "sent"
+		if method == "Network.webSocketFrameReceived" {
+			direction = "received"
+		}
+		opcode := intValue(resp["opcode"])
+		payload, _ := resp["payloadData"].(string)
+		var raw []byte
+		// Binary frames (opcode 2) arrive base64-encoded.
+		if opcode == 2 {
+			if decoded, err := base64Decode(payload); err == nil {
+				raw = decoded
+			} else {
+				raw = []byte(payload)
+			}
+		} else {
+			raw = []byte(payload)
+		}
+		n.wsPending = append(n.wsPending, netdb.WSFrame{
+			RequestID: id, URL: n.wsURLs[id], Direction: direction,
+			Opcode: opcode, Payload: raw, TSMS: time.Now().UnixMilli(),
+		})
+	}
+}
+
+// flushWS writes pending frames through the store.
+func (n *NetworkTool) flushWS(ctx context.Context, store *netdb.Store) {
+	n.mu.Lock()
+	frames := n.wsPending
+	n.wsPending = nil
+	n.mu.Unlock()
+	for _, f := range frames {
+		_ = store.AddWSFrame(ctx, f)
+	}
+}
+
+// ws lists captured WebSocket frames.
+func (n *NetworkTool) ws(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
+	id := strings.TrimSpace(str(args, "request_id"))
+	url := strings.TrimSpace(str(args, "url"))
+	if id == "" && url == "" {
+		return map[string]any{"ok": false, "error": "需要 request_id 或 url"}, nil
+	}
+	if conn := svc.current(); conn != nil {
+		n.collect(ctx, conn, store, n.session)
+	}
+	limit := integer(args, "limit")
+	includePayload := boolArg(args, "include_payload")
+	frames, err := store.ListWSFrames(ctx, id, url, limit, includePayload)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	items := make([]any, 0, len(frames))
+	for _, f := range frames {
+		row := map[string]any{"request_id": f.RequestID, "url": f.URL,
+			"direction": f.Direction, "opcode": f.Opcode, "size": f.Size, "ts_ms": f.TSMS}
+		if includePayload {
+			if isTextPayload(f.Opcode) {
+				row["payload"] = string(f.Payload)
+			} else {
+				row["payload_hex"] = hexLines(f.Payload, 0)
+			}
+		}
+		items = append(items, row)
+	}
+	return map[string]any{"ok": true, "count": len(items), "frames": items,
+		"note": "opcode 1=text，2=binary；binary 未 include_payload 时只给大小"}, nil
+}
+
+// isTextPayload reports whether the frame opcode carries UTF-8 text.
+func isTextPayload(opcode int) bool {
+	return opcode == 1 || opcode == 0
 }
 
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {

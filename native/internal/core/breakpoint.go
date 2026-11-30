@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,10 +28,23 @@ type BreakpointTool struct {
 	paused      bool
 	lastFrames  []any
 	breakpoints map[string]map[string]any // breakpointId -> info
+	snapshots   map[string]*bpSnapshot    // snapshotId -> captured pause state
+	snapOrder   []string
+}
+
+// bpSnapshot keeps a paused stack and its variables so they stay readable after
+// resume (CDP objectIds become invalid once execution continues).
+type bpSnapshot struct {
+	ID        string
+	TakenAt   time.Time
+	Reason    string
+	Frames    []any
+	Variables []any
 }
 
 func newBreakpointTool() *BreakpointTool {
-	return &BreakpointTool{breakpoints: map[string]map[string]any{}}
+	return &BreakpointTool{breakpoints: map[string]map[string]any{},
+		snapshots: map[string]*bpSnapshot{}}
 }
 
 var sourceURLSafe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -108,6 +122,10 @@ func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string
 		return t.evaluate(ctx, svc, args)
 	case "set_variable":
 		return t.setVariable(ctx, svc, args)
+	case "snapshot":
+		return t.readSnapshot(args), nil
+	case "snapshots":
+		return t.listSnapshots(), nil
 	case "list":
 		return t.list(svc), nil
 	default:
@@ -327,13 +345,165 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	}
 	t.savePause(conn, page.NextCursor, parsed)
 	hitIDs, _ := params["hitBreakpoints"].([]any)
+	counts := t.countHits(hitIDs)
+	snapshotID, snapshot := t.captureSnapshot(ctx, svc, parsed, str(params, "reason"))
 	return map[string]any{"ok": true, "hit": true, "reason": params["reason"],
 		"hit_breakpoints": params["hitBreakpoints"],
 		"hit_by_breakpoint": len(hitIDs) > 0,
+		"hit_counts":        counts,
 		"call_frames":       parsed,
+		"snapshot_id":       snapshotID,
+		"snapshot":          snapshot,
 		"cursor":            page.NextCursor,
 		"hint": "用 action=step 步进，action=inspect 读变量，action=resume 恢复；" +
-			"本引擎 reason 可能为 other，命中与否以 hit_breakpoints 非空为准"}, nil
+			"本引擎 reason 可能为 other，命中与否以 hit_breakpoints 非空为准；" +
+			"snapshot_id 可在 resume 后继续用 action=snapshot 回看"},
+		nil
+}
+
+// countHits increments per-breakpoint hit counters from CDP hitBreakpoints.
+// CDP ids are "scriptId:line:column"; ours are keyed by line:column:name, so
+// matching happens on the line/column pair.
+func (t *BreakpointTool) countHits(hitBreakpoints []any) map[string]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := map[string]int{}
+	for _, raw := range hitBreakpoints {
+		id, _ := raw.(string)
+		line, column := parseCDPBreakpointID(id)
+		for key, info := range t.breakpoints {
+			if intValue(info["line"]) == line && intValue(info["column"]) == column {
+				next := intValue(info["hit_count"]) + 1
+				info["hit_count"] = next
+				out[key] = next
+			}
+		}
+	}
+	return out
+}
+
+// parseCDPBreakpointID extracts line/column from "scriptId:line:column".
+func parseCDPBreakpointID(id string) (line, column int) {
+	parts := strings.Split(id, ":")
+	if len(parts) < 3 {
+		return 0, 0
+	}
+	line, _ = strconv.Atoi(strings.TrimSpace(parts[len(parts)-2]))
+	column, _ = strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
+	return line, column
+}
+
+// captureSnapshot stores the paused stack and the first few frames' variables
+// so they remain readable after resume.
+func (t *BreakpointTool) captureSnapshot(ctx context.Context, svc *Service, frames []any, reason string) (string, map[string]any) {
+	id := fmt.Sprintf("snap-%d", time.Now().UnixNano())
+	variables := []any{}
+	limit := 3
+	if len(frames) < limit {
+		limit = len(frames)
+	}
+	for i := 0; i < limit; i++ {
+		frame, ok := frames[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		callFrameID, _ := frame["call_frame_id"].(string)
+		if callFrameID == "" {
+			continue
+		}
+		scopes, _ := frame["scopes"].([]any)
+		entry := map[string]any{"frame": i, "scopes": []any{}}
+		for _, s := range scopes {
+			scope, ok := s.(map[string]any)
+			if !ok {
+				continue
+			}
+			objectID, _ := scope["object_id"].(string)
+			if objectID == "" {
+				continue
+			}
+			result, err := sendDebugger(ctx, svc, "Runtime.getProperties", map[string]any{
+				"objectId": objectID, "ownProperties": true,
+			})
+			if err != nil {
+				continue
+			}
+			props, _ := result["result"].([]any)
+			values := []any{}
+			for _, p := range props {
+				if len(values) >= 20 {
+					break
+				}
+				prop, ok := p.(map[string]any)
+				if !ok {
+					continue
+				}
+				row := map[string]any{"name": prop["name"]}
+				if v, ok := prop["value"].(map[string]any); ok {
+					row["type"] = v["type"]
+					if desc, ok := v["description"]; ok {
+						row["value"] = desc
+					} else if val, ok := v["value"]; ok {
+						row["value"] = val
+					}
+					if oid, ok := v["objectId"].(string); ok {
+						row["object_id"] = oid
+					}
+				}
+				values = append(values, row)
+			}
+			entry["scopes"] = append(entry["scopes"].([]any), map[string]any{
+				"type": scope["type"], "variables": values,
+			})
+		}
+		variables = append(variables, entry)
+	}
+	snap := &bpSnapshot{ID: id, TakenAt: time.Now(), Reason: reason, Frames: frames, Variables: variables}
+	t.mu.Lock()
+	t.snapshots[id] = snap
+	t.snapOrder = append(t.snapOrder, id)
+	// Keep the newest 20 snapshots.
+	for len(t.snapOrder) > 20 {
+		oldest := t.snapOrder[0]
+		t.snapOrder = t.snapOrder[1:]
+		delete(t.snapshots, oldest)
+	}
+	t.mu.Unlock()
+	return id, map[string]any{"taken_at": snap.TakenAt.UnixMilli(), "frames": len(frames),
+		"variables": variables}
+}
+
+// readSnapshot returns a stored snapshot by id, or the newest when id is empty.
+func (t *BreakpointTool) readSnapshot(args map[string]any) map[string]any {
+	id := strings.TrimSpace(str(args, "snapshot_id"))
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if id == "" && len(t.snapOrder) > 0 {
+		id = t.snapOrder[len(t.snapOrder)-1]
+	}
+	snap, ok := t.snapshots[id]
+	if !ok {
+		return map[string]any{"ok": false, "error": "快照不存在（最多保留 20 个）", "snapshot_id": id}
+	}
+	return map[string]any{"ok": true, "snapshot_id": snap.ID,
+		"taken_at": snap.TakenAt.UnixMilli(), "reason": snap.Reason,
+		"call_frames": snap.Frames, "variables": snap.Variables}
+}
+
+func (t *BreakpointTool) listSnapshots() map[string]any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	items := []any{}
+	for _, id := range t.snapOrder {
+		snap := t.snapshots[id]
+		if snap == nil {
+			continue
+		}
+		items = append(items, map[string]any{"snapshot_id": snap.ID,
+			"taken_at": snap.TakenAt.UnixMilli(), "reason": snap.Reason,
+			"frames": len(snap.Frames)})
+	}
+	return map[string]any{"ok": true, "count": len(items), "snapshots": items}
 }
 
 func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string]any) (any, error) {
