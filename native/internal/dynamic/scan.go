@@ -2,6 +2,7 @@ package dynamic
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"os"
@@ -133,12 +134,12 @@ func (m *Manager) ScanRules(args map[string]any) (any, error) {
 		}
 		return map[string]any{"rule": rule}, nil
 	case "update":
-		id, err := requireString(args, "id")
-		if err != nil {
-			return nil, err
+		id, name, _ := ruleSelector(args)
+		if id == "" && name == "" {
+			return nil, errors.New("id 或 name 必填（用于定位规则）")
 		}
 		for i := range rules {
-			if rules[i].ID != id {
+			if !matchRule(rules[i], id, name) {
 				continue
 			}
 			if value, ok := args["name"].(string); ok && value != "" {
@@ -163,29 +164,48 @@ func (m *Manager) ScanRules(args map[string]any) (any, error) {
 		}
 		return nil, fmt.Errorf("规则不存在")
 	case "remove":
-		id, err := requireString(args, "id")
-		if err != nil {
-			return nil, err
+		id, name, _ := ruleSelector(args)
+		if id == "" && name == "" {
+			return nil, errors.New("id 或 name 必填（用于定位规则）")
 		}
 		out := rules[:0]
-		removed := false
+		removedID := ""
 		for _, rule := range rules {
-			if rule.ID == id {
-				removed = true
+			if removedID == "" && matchRule(rule, id, name) {
+				removedID = rule.ID
 				continue
 			}
 			out = append(out, rule)
 		}
-		if !removed {
+		if removedID == "" {
 			return nil, fmt.Errorf("规则不存在")
 		}
 		if err := m.writeRules(out); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "id": id}, nil
+		return map[string]any{"ok": true, "id": removedID}, nil
 	default:
 		return nil, fmt.Errorf("未知 action: %s", action)
 	}
+}
+
+// ruleSelector accepts either the generated id or the human-readable name so
+// agents can address a rule with the value they saw in add/list responses.
+func ruleSelector(args map[string]any) (id, name string, err error) {
+	if value, ok := args["id"].(string); ok {
+		id = strings.TrimSpace(value)
+	}
+	if value, ok := args["name"].(string); ok {
+		name = strings.TrimSpace(value)
+	}
+	return id, name, nil
+}
+
+func matchRule(rule ScanRule, id, name string) bool {
+	if id != "" && rule.ID == id {
+		return true
+	}
+	return name != "" && rule.Name == name
 }
 
 var scanBinaryExt = map[string]bool{".wxapkg": true, ".png": true, ".jpg": true, ".zip": true, ".exe": true, ".dll": true, ".pak": true}

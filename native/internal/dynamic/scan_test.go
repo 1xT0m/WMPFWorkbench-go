@@ -52,6 +52,32 @@ func TestScanRulesAndReport(t *testing.T) {
 	}
 }
 
+func TestScanRulesByNameSelector(t *testing.T) {
+	m := New(t.TempDir(), func() CDP { return &fakeCDP{} })
+	added, err := m.ScanRules(map[string]any{"action": "add", "name": "byname", "pattern": `BYNAME_[0-9]+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := added.(map[string]any)["rule"].(ScanRule)
+	updated, err := m.ScanRules(map[string]any{"action": "update", "name": "byname", "severity": "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.(map[string]any)["rule"].(ScanRule).ID != rule.ID {
+		t.Fatal("update by name targeted the wrong rule")
+	}
+	removed, err := m.ScanRules(map[string]any{"action": "remove", "name": "byname"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed.(map[string]any)["id"] != rule.ID {
+		t.Fatal("remove by name returned the wrong id")
+	}
+	if _, err := m.ScanRules(map[string]any{"action": "remove", "name": "byname"}); err == nil {
+		t.Fatal("second remove should fail")
+	}
+}
+
 func TestNoiseSecretFilter(t *testing.T) {
 	if !isNoiseSecret(`TOKEN:"/1/wechatApp/getAccessToken"`) {
 		t.Fatal("endpoint path must be ignored")

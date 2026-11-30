@@ -1051,7 +1051,7 @@
   },
   {
     "name": "scan.rules",
-    "description": "敏感扫描规则管理；action 必填（默认 list）：list 列出全部；add 需 name + pattern（severity 默认 info），返回 rule.id；update 需 id（来自 add 返回的 rule.id），可改 name/pattern/severity/enabled；remove 需 id。失败返回 ok=false + reason。",
+    "description": "敏感扫描规则管理；action 必填（默认 list）：list 列出；add 需 pattern（name/severity 可选），返回 rule.id；update/remove 用 id 或 name 定位（二选一，建议用 add 返回的 id），update 可改 name/pattern/severity/enabled；失败 ok=false + reason。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1069,7 +1069,7 @@
         },
         "name": {
           "type": "string",
-          "description": "规则名称（仅 add/update 使用）",
+          "description": "规则名称（add 时必填；update/remove 时与 id 二选一用于定位）",
           "default": "",
           "title": "名称"
         },
@@ -1087,7 +1087,7 @@
         },
         "id": {
           "type": "string",
-          "description": "规则 id（add 返回的 rule.id；update/remove 必填）",
+          "description": "规则 id（add 返回；与 name 二选一）",
           "default": "",
           "title": "标识"
         },
