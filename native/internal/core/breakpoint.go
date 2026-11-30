@@ -102,6 +102,8 @@ func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string
 		return t.resume(ctx, svc)
 	case "remove":
 		return t.remove(ctx, svc, args)
+	case "pause_on_exceptions":
+		return t.pauseOnExceptions(ctx, svc, args)
 	case "list":
 		return t.list(svc), nil
 	default:
@@ -175,9 +177,11 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	}
 	// Install the breakpoint before running the source; otherwise the script has
 	// already finished and the breakpoint can never be hit.
-	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpointByUrl", map[string]any{
-		"urlRegex": urlPattern(name), "lineNumber": line, "columnNumber": column,
-	})
+	params := map[string]any{"urlRegex": urlPattern(name), "lineNumber": line, "columnNumber": column}
+	if condition := strings.TrimSpace(str(args, "condition")); condition != "" {
+		params["condition"] = condition
+	}
+	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpointByUrl", params)
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
@@ -187,7 +191,8 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	}
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "name", "name": name,
-		"line": line, "column": column, "locations": result["locations"]}
+		"line": line, "column": column, "locations": result["locations"],
+		"condition": params["condition"]}
 	t.mu.Unlock()
 	// Execute the source asynchronously: a paused runtime makes Runtime.evaluate
 	// block until resume, so this call would otherwise hang the tool.
@@ -237,9 +242,13 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
 		t.saveCursor(conn, page.NextCursor)
 	}
-	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpoint", map[string]any{
+	params := map[string]any{
 		"location": map[string]any{"scriptId": scriptID, "lineNumber": line, "columnNumber": column},
-	})
+	}
+	if condition := strings.TrimSpace(str(args, "condition")); condition != "" {
+		params["condition"] = condition
+	}
+	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpoint", params)
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
@@ -249,7 +258,8 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	}
 	t.mu.Lock()
 	t.breakpoints[id] = map[string]any{"id": id, "by": "script", "script_id": scriptID,
-		"line": line, "column": column, "actual_location": result["actualLocation"]}
+		"line": line, "column": column, "actual_location": result["actualLocation"],
+		"condition": params["condition"]}
 	t.mu.Unlock()
 	return map[string]any{"ok": true, "breakpoint_id": id, "script_id": scriptID,
 		"line": line, "column": column, "actual_location": result["actualLocation"]}, nil
@@ -265,7 +275,7 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	cursor, paused, frames := t.state(conn)
 	if paused && len(frames) > 0 {
 		return map[string]any{"ok": true, "hit": true, "already_paused": true,
-			"reason": "still_paused", "call_frames": frames,
+			"reason": "still_paused", "call_frames": frames, "hit_by_breakpoint": false,
 			"hint": "运行时仍处于暂停状态；用 action=step 步进或 action=resume 恢复"}, nil
 	}
 	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
@@ -312,10 +322,14 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 			"cursor": page.NextCursor}, nil
 	}
 	t.savePause(conn, page.NextCursor, parsed)
+	hitIDs, _ := params["hitBreakpoints"].([]any)
 	return map[string]any{"ok": true, "hit": true, "reason": params["reason"],
-		"hit_breakpoints": params["hitBreakpoints"], "call_frames": parsed,
-		"cursor": page.NextCursor,
-		"hint": "用 action=step 步进，action=inspect 读变量，action=resume 恢复"}, nil
+		"hit_breakpoints": params["hitBreakpoints"],
+		"hit_by_breakpoint": len(hitIDs) > 0,
+		"call_frames":       parsed,
+		"cursor":            page.NextCursor,
+		"hint": "用 action=step 步进，action=inspect 读变量，action=resume 恢复；" +
+			"本引擎 reason 可能为 other，命中与否以 hit_breakpoints 非空为准"}, nil
 }
 
 func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string]any) (any, error) {
@@ -478,6 +492,28 @@ func (t *BreakpointTool) resume(ctx context.Context, svc *Service) (any, error) 
 	}
 	t.clearPause(conn)
 	return map[string]any{"ok": true, "resumed": true, "was_paused": was}, nil
+}
+
+// pauseOnExceptions toggles exception breakpoints. state is one of
+// none/caught/uncaught/all; omitted state defaults to "all".
+func (t *BreakpointTool) pauseOnExceptions(ctx context.Context, svc *Service, args map[string]any) (any, error) {
+	state := strings.TrimSpace(str(args, "state"))
+	if state == "" {
+		state = "all"
+	}
+	switch state {
+	case "none", "caught", "uncaught", "all":
+	default:
+		return map[string]any{"ok": false, "error": "state 只能是 none/caught/uncaught/all"}, nil
+	}
+	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	if _, err := sendDebugger(ctx, svc, "Debugger.setPauseOnExceptions", map[string]any{"state": state}); err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	return map[string]any{"ok": true, "state": state,
+		"hint": "异常触发后可用 action=hit 读取暂停栈；用 state=none 关闭"}, nil
 }
 
 func (t *BreakpointTool) remove(ctx context.Context, svc *Service, args map[string]any) (any, error) {

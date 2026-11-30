@@ -153,6 +153,29 @@ func TestStateResetsOnConnectionChange(t *testing.T) {
 	}
 }
 
+func TestPauseOnExceptionsStateValidation(t *testing.T) {
+	tool := newBreakpointTool()
+	s := &Service{breakpoints: tool}
+	out, err := s.Call(context.Background(), "cdp.breakpoint",
+		map[string]any{"action": "pause_on_exceptions", "state": "bogus"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := out.(map[string]any); m["ok"] != false {
+		t.Fatalf("invalid state should fail: %#v", m)
+	}
+	// Valid state without a connection fails on the connection, not the state.
+	out, err = s.Call(context.Background(), "cdp.breakpoint",
+		map[string]any{"action": "pause_on_exceptions", "state": "uncaught"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := out.(map[string]any)
+	if msg, _ := m["error"].(string); !strings.Contains(msg, "CDP 未连接") {
+		t.Fatalf("expected connection error for valid state, got %#v", m)
+	}
+}
+
 func TestBreakpointHelpers(t *testing.T) {
 	if got := friendlyBreakpointError(errTest("Debugger.setBreakpoint: Could not resolve breakpoint"), 100); !strings.Contains(got, "100") {
 		t.Fatalf("friendly error lost column: %q", got)

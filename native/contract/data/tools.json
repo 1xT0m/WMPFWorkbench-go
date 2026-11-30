@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp.breakpoint",
-    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，传 source 会先下断点再异步执行）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（若已暂停则直接返回已有栈帧，不会空等）；step 步进(over/into/out)；inspect 读作用域变量(可指定 frame)；resume 恢复；remove 删除断点；list 列出当前连接的断点。\n典型流程：set_by_name(source=脚本源码) → hit → inspect → step → resume。命中判定看 hit 的 hit_breakpoints 非空（本引擎 reason 可能为 \"other\"）；断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
+    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL 与转义，传 source 会先下断点再异步执行，可传 condition 做条件断点）；set_by_script 按 scriptId+行列下断点；hit 返回当前暂停的调用栈（已暂停则直接返回，不空等）；step 步进(over/into/out)；inspect 读作用域变量(可指定 frame)；resume 恢复；remove 删除断点；pause_on_exceptions 设置异常断点(none/caught/uncaught/all)；list 列出当前连接的断点。\n典型流程：set_by_name(source=脚本源码) → hit → inspect → step → resume。命中判定看 hit_by_breakpoint / hit_breakpoints 是否非空（本引擎 reason 可能为 \"other\"）；断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板，但暂停是共享的。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -350,6 +350,7 @@
             "inspect",
             "resume",
             "remove",
+            "pause_on_exceptions",
             "list"
           ],
           "description": "操作类型"
@@ -408,6 +409,22 @@
           "type": "integer",
           "title": "栈帧序号",
           "description": "inspect 用：call_frames 的下标，默认 0（最内层帧）"
+        },
+        "condition": {
+          "type": "string",
+          "title": "条件表达式",
+          "description": "set_* 用：只有该表达式为真时才暂停（条件断点）"
+        },
+        "state": {
+          "type": "string",
+          "title": "异常暂停状态",
+          "enum": [
+            "none",
+            "caught",
+            "uncaught",
+            "all"
+          ],
+          "description": "pause_on_exceptions 用，默认 all；none 关闭"
         }
       },
       "required": [
