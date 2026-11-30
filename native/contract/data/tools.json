@@ -159,76 +159,26 @@
   },
   {
     "name": "jump_mini_program",
-    "description": "在已启动并已 cdp_connect 的小程序内，通过真实按钮事件触发 wx.navigateToMiniProgram 跳到任意目标 AppID，并自动点击确认框。用于绕过独立 launch 的应用宝收录限制；目标通过小程序内跳转打开后，active_appid/jumped 会切换，CDP 继续路由到当前目标。\n\n需要先 launch 一个带可用跳转入口的来源小程序，再 cdp_connect。target_appid 必须是 wx + 16 位小写十六进制。auto_confirm=true 时会按 selector/文本查找确认控件并注入真实点击事件。",
+    "description": "在已运行的小程序内发起跳转；native hook 在 native JSAPI 层改写目标 AppID，无需按钮/坐标/确认弹窗。target_appid 必填（wx+16 位小写十六进制），timeout_ms 默认 20000。跳转成功后 active_appid 切换，CDP 继续路由到新目标。需要先 launch 并 cdp_connect。",
     "inputSchema": {
+      "type": "object",
+      "title": "参数",
       "properties": {
         "target_appid": {
-          "title": "Target Appid",
           "type": "string",
-          "description": "目标小程序 AppID（wx + 16 位小写十六进制）；跳转后 active_appid 切换为该值"
-        },
-        "source_handler": {
-          "default": "goYY",
-          "title": "来源处理器",
-          "type": "string",
-          "description": "源页面里触发跳转的入口处理器名（默认 goYY），对应按钮的 bindtap 方法"
-        },
-        "button_selector": {
-          "default": ".yy-btn",
-          "title": "按钮选择器",
-          "type": "string",
-          "description": "触发跳转的按钮 CSS 选择器（默认 .yy-btn），mode=dom 时优先使用"
-        },
-        "source_x": {
-          "default": 70,
-          "title": "来源 X",
-          "type": "number",
-          "description": "兜底点击坐标 X（CSS 像素，默认 70）；选择器找不到按钮时按坐标点击"
-        },
-        "source_y": {
-          "default": 260,
-          "title": "来源 Y",
-          "type": "number",
-          "description": "兜底点击坐标 Y（CSS 像素，默认 260）"
-        },
-        "confirm_selector": {
-          "default": "button.btn_allow",
-          "title": "确认选择器",
-          "type": "string",
-          "description": "跳转确认弹窗“允许”按钮选择器（默认 button.btn_allow）"
+          "title": "Target AppID",
+          "description": "目标小程序 AppID（wx+16 位小写十六进制）"
         },
         "timeout_ms": {
+          "type": "integer",
           "default": 20000,
           "title": "超时毫秒",
-          "type": "integer",
-          "description": "等待按钮/确认弹窗出现的超时毫秒数（默认 20000）"
-        },
-        "auto_confirm": {
-          "default": true,
-          "title": "Auto Confirm",
-          "type": "boolean",
-          "description": "是否自动点击确认弹窗（默认 true）；false 时只触发跳转不点确认"
-        },
-        "mode": {
-          "type": "string",
-          "enum": [
-            "dom",
-            "direct"
-          ],
-          "default": "dom",
-          "description": "dom=真实按钮点击（默认）；direct=通过 WeixinJSBridge.invoke 直接跳转"
-        },
-        "bridge_appid": {
-          "type": "string",
-          "description": "跳板小程序 AppID",
-          "title": "跳板 AppID"
+          "description": "等待目标变为 active 的超时（1000-120000）"
         }
       },
       "required": [
         "target_appid"
-      ],
-      "title": "参数",
-      "type": "object"
+      ]
     }
   },
   {

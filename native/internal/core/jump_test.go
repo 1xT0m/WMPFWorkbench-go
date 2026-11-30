@@ -5,54 +5,33 @@ import (
 	"testing"
 )
 
-func TestValidateJumpArgs(t *testing.T) {
-	valid := map[string]any{"target_appid": "wxde8ac0a21135c07d"}
-	args, err := validateJumpArgs(valid)
+func TestValidateJumpArgsNativeOnly(t *testing.T) {
+	args, err := validateJumpArgs(map[string]any{"target_appid": "wx1234567890abcdef"})
 	if err != nil {
-		t.Fatalf("valid args rejected: %v", err)
+		t.Fatal(err)
 	}
-	if args.SourceHandler != "goYY" || args.ButtonSelector != ".yy-btn" || args.ConfirmSelector != "button.btn_allow" {
-		t.Fatalf("unexpected defaults: %+v", args)
+	if args.TargetAppID != "wx1234567890abcdef" || args.TimeoutMS != 20000 {
+		t.Fatalf("unexpected defaults: %#v", args)
 	}
-	if args.TimeoutMS != 20000 || !args.AutoConfirm {
-		t.Fatalf("unexpected timeout/auto: %+v", args)
+	if _, err := validateJumpArgs(map[string]any{"target_appid": "WX123"}); err == nil {
+		t.Fatal("invalid appid accepted")
 	}
-	if args.SourceX != 70 || args.SourceY != 260 {
-		t.Fatalf("unexpected source fallback: %+v", args)
+	if _, err := validateJumpArgs(map[string]any{"target_appid": "wx1234567890abcdef", "timeout_ms": 100}); err == nil {
+		t.Fatal("out-of-range timeout accepted")
 	}
-	for _, bad := range []map[string]any{
-		{},
-		{"target_appid": "not-an-appid"},
-		{"target_appid": "wxde8ac0a21135c07d", "source_handler": ""},
-		{"target_appid": "wxde8ac0a21135c07d", "button_selector": ""},
-	} {
-		if _, err := validateJumpArgs(bad); err == nil {
-			t.Fatalf("expected rejection for %v", bad)
-		}
+	if _, err := validateJumpArgs(map[string]any{"target_appid": "wx1234567890abcdef", "timeout_ms": "slow"}); err == nil {
+		t.Fatal("non-integer timeout accepted")
 	}
 }
 
-func TestBuildInjectJumpScript(t *testing.T) {
-	args := jumpArgs{TargetAppID: "wxde8ac0a21135c07d", SourceHandler: "goYY"}
-	js := buildInjectJumpScript(args)
-	for _, want := range []string{
-		"iframe[name=appContext]", "__wmpfJumpEvidence", "navigateToMiniProgram",
-		"goYY", "wxde8ac0a21135c07d",
-	} {
+func TestBuildJumpTriggerScriptUsesNavigateAPI(t *testing.T) {
+	js := buildJumpTriggerScript("wx1234567890abcdef")
+	for _, want := range []string{"navigateToMiniProgram", "wx1234567890abcdef", "appContext", "__wmpfJumpEvidence"} {
 		if !strings.Contains(js, want) {
-			t.Fatalf("inject script missing %q", want)
+			t.Fatalf("trigger script missing %q", want)
 		}
 	}
-	if strings.Contains(js, `target_appid"; alert`) {
-		t.Fatal("script should JSON-quote injected values")
-	}
-}
-
-func TestBuildRectScript(t *testing.T) {
-	js := buildRectScript(".yy-btn", "button.btn_allow")
-	for _, want := range []string{"getBoundingClientRect", ".yy-btn", "btn_allow", "viewport"} {
-		if !strings.Contains(js, want) {
-			t.Fatalf("rect script missing %q", want)
-		}
+	if strings.Contains(js, "source_handler") || strings.Contains(js, "button_selector") {
+		t.Fatal("trigger script still depends on DOM button/coordinate parameters")
 	}
 }
