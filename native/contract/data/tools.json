@@ -290,7 +290,7 @@
   },
   {
     "name": "cdp_send",
-    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\nPage.getFrameTree 因引擎已确认缺陷被明确拒绝。\n断点/调试可用：Debugger.enable / Debugger.pause / Debugger.resume / Debugger.setBreakpointByUrl / Debugger.setBreakpointOnFunctionCall。本引擎脚本多为内联编译、url 为空，setBreakpointByUrl 常无法命中；更可靠的是 Debugger.pause 强制暂停后用 cdp_events 的 method_filter=[\"Debugger.paused\"] 读取 callFrames / scopeChain，或先用 cdp_evaluate(by_value=false) 拿函数 objectId 再 setBreakpointOnFunctionCall。\n异步事件不随命令返回，请用 cdp_events 读取。Runtime 已由桥自动 enable；Network/Debugger 等其他域需先发送 *.enable。",
+    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\nPage.getFrameTree 因引擎已确认缺陷被明确拒绝。\n断点/调试（均已在本引擎实测）：Debugger.enable / pause / resume / setBreakpointByUrl / setBreakpoint / stepOver / stepInto / stepOut。\n按位置下断点的正确姿势：先用 cdp_evaluate 执行带 `//# sourceURL=<name>.js` 的脚本，再 setBreakpointByUrl {urlRegex:\"<name>\\.js\", lineNumber:0, columnNumber:0}，执行同名脚本即命中（Debugger.paused 的 hitBreakpoints 非空）。本引擎内置脚本 url 多为空，直接对 page-frame.html 下 URL 断点不会命中；也可用 setBreakpoint {location:{scriptId,lineNumber,columnNumber}} 对已加载脚本按列下断点（需列在脚本范围内）。\n暂停后用 cdp_events 的 method_filter=[\"Debugger.paused\"] 读 callFrames/scopeChain，再用 Runtime.getProperties(objectId) 取变量；stepOver/stepInto/stepOut 每步都会产生 Debugger.resumed + Debugger.paused(reason:\"step\")。\n异步事件不随命令返回，请用 cdp_events 读取。Runtime 已由桥自动 enable；Network/Debugger 等其他域需先发送 *.enable。",
     "inputSchema": {
       "properties": {
         "method": {
@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp_events",
-    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或域前缀列表，例如 [\"Network.*\"] 或 [\"Debugger.paused\"]（断点命中时读 callFrames/scopeChain）。\nsince 省略从最早保留事件读；\"now\" 立即返回当前游标，之后传 next_cursor 续读。游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\nlimit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\nRuntime 已由桥在 setup 时自动 enable；Network/Debugger 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。",
+    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或域前缀列表，例如 [\"Network.*\"] 或 [\"Debugger.paused\"]（断点命中/步进后读 callFrames/scopeChain）。\nsince 省略从最早保留事件读；\"now\" 立即返回当前游标，之后传 next_cursor 续读。游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\nlimit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\nRuntime 已由桥在 setup 时自动 enable；Network/Debugger 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。",
     "inputSchema": {
       "properties": {
         "method_filter": {
