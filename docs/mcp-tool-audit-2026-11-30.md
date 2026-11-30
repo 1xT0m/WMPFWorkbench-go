@@ -224,3 +224,11 @@ agent 的决策链是：**选工具 → 填参数 → 解读结果**。每一环
 2. **精简的净收益在族内**：7 族 23 个工具合并为 7 个，选择空间减 43%，同族动作歧义消除；代价是多一步 action 选择，必须用逐 action 描述 + enum + 示例补足。
 3. **高频独立能力不合并**：CDP 6 个、launch/close、search/get_app_detail、decrypt、extract 等 16 个保留。合并只针对低频管理动作。
 4. **落地顺序**：先补 schema（required/字段描述/示例/失败语义）→ 再 A/B → 通过才合并。补 schema 是零风险、立即收益；合并是有测试门槛的破坏性变更。
+
+## 8. 修复进展
+
+- `2895814`：`cdp_scripts` 描述改为“scriptParsed 已放行”（原写 count 通常为 0）；`cdp_local_targets` 补 attach 用法；`cdp_evaluate` 补 `by_value`。
+- `8bb0c26`：修正误导性字段描述（`userscript.add.source`、`route.navigate.method`、`cloud_capture.replay.name`、`wxapi.replay.name`、`runtime_status.include_processes`），去掉免责句与过时案例。
+- `fd05c5c`：补齐 7 个工具的 `required` + `export_mini_program` 的 anyOf 二选一。
+- 本轮：补齐 9 个空字段描述（`jump_mini_program` 8 个 + `export_mini_program.concurrency`），为 6 个高频工具加 `examples`（launch / search_mini_programs / cdp_evaluate / cdp_send / cdp_scripts / wxapi.replay）。
+- 待做：20 任务 A/B、7 族合并（40 → 23）。

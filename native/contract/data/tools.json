@@ -36,7 +36,14 @@
         "keyword"
       ],
       "title": "参数",
-      "type": "object"
+      "type": "object",
+      "examples": [
+        {
+          "keyword": "羊了个羊",
+          "source": "online",
+          "limit": 5
+        }
+      ]
     }
   },
   {
@@ -122,7 +129,14 @@
         "appid"
       ],
       "title": "参数",
-      "type": "object"
+      "type": "object",
+      "examples": [
+        {
+          "appid": "wx141bfb9b73c970a9",
+          "wait_ready": true,
+          "hide_window": true
+        }
+      ]
     }
   },
   {
@@ -150,42 +164,50 @@
       "properties": {
         "target_appid": {
           "title": "Target Appid",
-          "type": "string"
+          "type": "string",
+          "description": "目标小程序 AppID（wx + 16 位小写十六进制）；跳转后 active_appid 切换为该值"
         },
         "source_handler": {
           "default": "goYY",
           "title": "来源处理器",
-          "type": "string"
+          "type": "string",
+          "description": "源页面里触发跳转的入口处理器名（默认 goYY），对应按钮的 bindtap 方法"
         },
         "button_selector": {
           "default": ".yy-btn",
           "title": "按钮选择器",
-          "type": "string"
+          "type": "string",
+          "description": "触发跳转的按钮 CSS 选择器（默认 .yy-btn），mode=dom 时优先使用"
         },
         "source_x": {
           "default": 70,
           "title": "来源 X",
-          "type": "number"
+          "type": "number",
+          "description": "兜底点击坐标 X（CSS 像素，默认 70）；选择器找不到按钮时按坐标点击"
         },
         "source_y": {
           "default": 260,
           "title": "来源 Y",
-          "type": "number"
+          "type": "number",
+          "description": "兜底点击坐标 Y（CSS 像素，默认 260）"
         },
         "confirm_selector": {
           "default": "button.btn_allow",
           "title": "确认选择器",
-          "type": "string"
+          "type": "string",
+          "description": "跳转确认弹窗“允许”按钮选择器（默认 button.btn_allow）"
         },
         "timeout_ms": {
           "default": 20000,
           "title": "超时毫秒",
-          "type": "integer"
+          "type": "integer",
+          "description": "等待按钮/确认弹窗出现的超时毫秒数（默认 20000）"
         },
         "auto_confirm": {
           "default": true,
           "title": "Auto Confirm",
-          "type": "boolean"
+          "type": "boolean",
+          "description": "是否自动点击确认弹窗（默认 true）；false 时只触发跳转不点确认"
         },
         "mode": {
           "type": "string",
@@ -194,7 +216,7 @@
             "direct"
           ],
           "default": "dom",
-          "description": "direct 模式通过 WeixinJSBridge.invoke 直接跳转。"
+          "description": "dom=真实按钮点击（默认）；direct=通过 WeixinJSBridge.invoke 直接跳转"
         },
         "bridge_appid": {
           "type": "string",
@@ -287,7 +309,16 @@
         "expression"
       ],
       "title": "参数",
-      "type": "object"
+      "type": "object",
+      "examples": [
+        {
+          "expression": "location.href"
+        },
+        {
+          "expression": "document.title",
+          "by_value": true
+        }
+      ]
     }
   },
   {
@@ -321,7 +352,17 @@
         "method"
       ],
       "title": "参数",
-      "type": "object"
+      "type": "object",
+      "examples": [
+        {
+          "method": "Network.enable",
+          "params_json": "{}"
+        },
+        {
+          "method": "Debugger.enable",
+          "params_json": "{}"
+        }
+      ]
     }
   },
   {
@@ -415,7 +456,17 @@
         }
       },
       "title": "参数",
-      "type": "object"
+      "type": "object",
+      "examples": [
+        {
+          "max_bytes": 12000
+        },
+        {
+          "script_id": "3",
+          "offset": 0,
+          "max_bytes": 40000
+        }
+      ]
     }
   },
   {
@@ -685,7 +736,8 @@
         "concurrency": {
           "type": "integer",
           "default": 3,
-          "title": "Concurrency"
+          "title": "并发数",
+          "description": "并发下载分包数（默认 3，范围 1-8）"
         },
         "unpack": {
           "type": "boolean",
@@ -989,6 +1041,15 @@
       },
       "required": [
         "api"
+      ],
+      "examples": [
+        {
+          "api": "wx.request",
+          "data": {
+            "url": "https://example.com/a",
+            "method": "GET"
+          }
+        }
       ]
     }
   },
