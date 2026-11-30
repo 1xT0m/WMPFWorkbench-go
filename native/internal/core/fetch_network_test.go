@@ -108,7 +108,7 @@ func TestNetDBPersistsAndQueries(t *testing.T) {
 		t.Fatalf("get wrong: %+v %v", got, err)
 	}
 	// Clear one session.
-	if err := store.Clear(ctx, "s"); err != nil {
+	if _, err := store.Clear(ctx, "", "s"); err != nil {
 		t.Fatal(err)
 	}
 	_, total, _ = store.List(ctx, netdb.Query{SessionID: "s", Limit: 10})
@@ -143,6 +143,68 @@ func TestNetDBFiltersByAppID(t *testing.T) {
 	hits, err := store.Search(ctx, "", "wxBBB", "https://b", "url", false, 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("search by appid wrong: %v %v", hits, err)
+	}
+}
+
+func TestNetDBDeleteAndClearByAppID(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, r := range []*netdb.Record{
+		{RequestID: "d1", SessionID: "s1", AppID: "wxA", URL: "https://a/1", StartedMS: 1},
+		{RequestID: "d2", SessionID: "s1", AppID: "wxA", URL: "https://a/2", StartedMS: 2},
+		{RequestID: "d3", SessionID: "s2", AppID: "wxB", URL: "https://b/1", StartedMS: 3},
+	} {
+		store.Enqueue(r)
+	}
+	store.Flush(2 * time.Second)
+	ctx := context.Background()
+
+	if err := store.Delete(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "d1"); err == nil {
+		t.Fatal("deleted record still readable")
+	}
+	// Clear only wxA.
+	n, err := store.Clear(ctx, "wxA", "")
+	if err != nil || n != 1 {
+		t.Fatalf("clear wxA deleted %d, err=%v", n, err)
+	}
+	rows, total, _ := store.List(ctx, netdb.Query{Limit: 10})
+	if total != 1 || rows[0].RequestID != "d3" {
+		t.Fatalf("unexpected remaining rows: %v", rows)
+	}
+}
+
+func TestNetDBSearchBodyStaysInSQL(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	big := make([]byte, 64*1024)
+	for i := range big {
+		big[i] = 'x'
+	}
+	copy(big, []byte(`{"needle":"found-me"}`))
+	store.Enqueue(&netdb.Record{RequestID: "big", SessionID: "s", AppID: "wxA",
+		URL: "https://a/big", Method: "GET", StartedMS: 1, Body: big})
+	store.Enqueue(&netdb.Record{RequestID: "small", SessionID: "s", AppID: "wxA",
+		URL: "https://a/small", Method: "GET", StartedMS: 2, Body: []byte("other")})
+	store.Flush(2 * time.Second)
+	ctx := context.Background()
+
+	hits, err := store.Search(ctx, "", "wxA", "found-me", "response", false, 10)
+	if err != nil || len(hits) != 1 || hits[0].RequestID != "big" {
+		t.Fatalf("body search wrong: %v %v", hits, err)
+	}
+	// Regex over url.
+	regexHits, err := store.Search(ctx, "", "wxA", `a/(big|small)$`, "url", true, 10)
+	if err != nil || len(regexHits) != 2 {
+		t.Fatalf("regex search wrong: %v %v", regexHits, err)
 	}
 }
 

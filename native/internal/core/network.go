@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wmpfworkbench/internal/cdp"
@@ -15,18 +16,21 @@ import (
 // Only in-flight requests are kept in memory for event merging; completed
 // history lives in SQLite so it survives restarts and queries stay fast.
 type NetworkTool struct {
-	mu      sync.Mutex
-	connKey string
-	cursor  string
-	started bool
-	enabled bool
-	session string
-	appid   string
-	active  map[string]*netdb.Record
+	mu       sync.Mutex
+	connKey  string
+	cursor   string
+	started  bool
+	enabled  bool
+	session  string
+	appid    string
+	active   map[string]*netdb.Record
+	bodyCh   chan string
+	bodyOnce sync.Once
+	caching  atomic.Uint64
 }
 
 func newNetworkTool() *NetworkTool {
-	return &NetworkTool{active: map[string]*netdb.Record{}}
+	return &NetworkTool{active: map[string]*netdb.Record{}, bodyCh: make(chan string, 512)}
 }
 
 func (n *NetworkTool) resetFor(conn *cdp.Session) {
@@ -77,6 +81,7 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 	}
 	n.resetFor(conn)
 	n.session, n.appid = svc.activeLaunch()
+	n.bodyOnce.Do(func() { go n.bodyWorker(svc, store) })
 	if err := n.ensureEnabled(ctx, svc); err != nil {
 		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
 	}
@@ -92,14 +97,25 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 	case "search":
 		return n.search(ctx, svc, store, args)
 	case "clear":
+		appid := sessionOr(args, n.appid)
 		session := str(args, "session_id")
-		if session == "" {
-			session = svc.activeSessionKey()
+		if appid == "" && session == "" {
+			return map[string]any{"ok": false, "error": "clear 需要 appid 或 session_id，避免误删全部；要清空请显式传 appid"}, nil
 		}
-		if err := store.Clear(ctx, session); err != nil {
+		n, err := store.Clear(ctx, appid, session)
+		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
-		return map[string]any{"ok": true, "cleared": session}, nil
+		return map[string]any{"ok": true, "deleted": n, "appid": appid, "session_id": session}, nil
+	case "delete":
+		id := strings.TrimSpace(str(args, "request_id"))
+		if id == "" {
+			return map[string]any{"ok": false, "error": "request_id 必填"}, nil
+		}
+		if err := store.Delete(ctx, id); err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		return map[string]any{"ok": true, "deleted": id}, nil
 	default:
 		return map[string]any{"ok": false, "error": "未知 action: " + action}, nil
 	}
@@ -196,6 +212,12 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 		rec.FinishedMS = now
 		rec.DurationMS = rec.FinishedMS - rec.StartedMS
 		delete(n.active, id)
+		if shouldCacheBody(rec) {
+			select {
+			case n.bodyCh <- id:
+			default:
+			}
+		}
 	case "Network.loadingFailed":
 		rec.Failed = true
 		rec.ErrorText, _ = params["errorText"].(string)
@@ -234,7 +256,7 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	if q.Offset < 0 {
 		q.Offset = 0
 	}
-	if q.Limit < 1 || q.Limit > 500 {
+	if q.Limit < 1 || q.Limit > 1000 {
 		q.Limit = 100
 	}
 	records, total, err := store.List(ctx, q)
@@ -324,6 +346,48 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 	return map[string]any{"ok": true, "count": len(items), "scope": scope,
 		"regex": boolArg(args, "regex"), "items": items,
 		"note": "response 搜索只覆盖已缓存响应体的请求；用 get?include_body=true 先缓存"}, nil
+}
+
+// shouldCacheBody limits background body capture to small textual payloads so
+// response-body search works without pulling megabytes off the wire.
+func shouldCacheBody(rec *netdb.Record) bool {
+	if rec == nil || rec.Bytes > 512*1024 {
+		return false
+	}
+	mime := strings.ToLower(rec.MimeType)
+	for _, key := range []string{"json", "text", "javascript", "xml", "html", "x-www-form-urlencoded"} {
+		if strings.Contains(mime, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyWorker caches response bodies in the background with bounded concurrency.
+func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
+	sem := make(chan struct{}, 2)
+	for id := range n.bodyCh {
+		if svc.current() == nil {
+			continue
+		}
+		sem <- struct{}{}
+		go func(id string) {
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rec, err := store.Get(ctx, id)
+			if err != nil || len(rec.Body) > 0 {
+				return
+			}
+			body, err := n.fetchResponseBody(ctx, svc, id)
+			if err != nil || len(body) > 512*1024 {
+				return
+			}
+			rec.Body = []byte(body)
+			store.Enqueue(rec)
+			n.caching.Add(1)
+		}(id)
+	}
 }
 
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {

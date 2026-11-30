@@ -472,73 +472,149 @@ func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 }
 
 // Search matches a pattern in the URL, request body or response body.
-// session/appid narrow the candidate set; an empty value is not applied.
+// Non-regex searches run entirely inside SQLite (LIKE), so large response
+// bodies are never copied into Go memory; only matching rows come back.
+// Regex searches read only the target column to keep memory bounded.
 func (s *Store) Search(ctx context.Context, session, appid, pattern, scope string, useRegex bool, limit int) ([]Record, error) {
-	where := []string{"1=1"}
+	base := []string{"1=1"}
 	args := []any{}
 	if session != "" {
-		where = append(where, "session_id = ?")
+		base = append(base, "session_id = ?")
 		args = append(args, session)
 	}
 	if appid != "" {
-		where = append(where, "appid = ?")
+		base = append(base, "appid = ?")
 		args = append(args, appid)
 	}
+	if limit < 1 {
+		limit = 20
+	}
+
+	if !useRegex {
+		like := "%" + pattern + "%"
+		switch scope {
+		case "request":
+			base = append(base, "post_data LIKE ?")
+			args = append(args, like)
+		case "response":
+			base = append(base, "CAST(body AS TEXT) LIKE ?")
+			args = append(args, like)
+		case "all":
+			base = append(base, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+			args = append(args, like, like, like)
+		default: // url
+			base = append(base, "url LIKE ?")
+			args = append(args, like)
+		}
+		query := "SELECT " + summaryColumns + " FROM requests WHERE " +
+			strings.Join(base, " AND ") + " ORDER BY started_ms DESC LIMIT ?"
+		args = append(args, limit)
+		rows, err := s.read.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanSummary(rows)
+	}
+
+	// Regex: SQLite has no regex operator, so fetch only the target text and
+	// filter in Go. The candidate window is bounded to protect memory.
+	var column string
+	switch scope {
+	case "request":
+		column = "COALESCE(post_data,'')"
+	case "response":
+		column = "COALESCE(CAST(body AS TEXT),'')"
+	case "all":
+		column = "(url || ' ' || COALESCE(post_data,'') || ' ' || COALESCE(CAST(body AS TEXT),''))"
+	default:
+		column = "url"
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.read.QueryContext(ctx,
-		"SELECT "+columns+" FROM requests WHERE "+strings.Join(where, " AND ")+
+		"SELECT request_id, "+column+" FROM requests WHERE "+strings.Join(base, " AND ")+
 			" ORDER BY started_ms DESC LIMIT 2000", args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	all, err := scanRecords(rows)
+	var ids []string
+	for rows.Next() {
+		var id, text string
+		if err := rows.Scan(&id, &text); err != nil {
+			continue
+		}
+		if re.MatchString(text) {
+			ids = append(ids, id)
+			if len(ids) >= limit {
+				break
+			}
+		}
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return []Record{}, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	idArgs := make([]any, len(ids))
+	for i, id := range ids {
+		idArgs[i] = id
+	}
+	res, err := s.read.QueryContext(ctx,
+		"SELECT "+summaryColumns+" FROM requests WHERE request_id IN ("+placeholders+")", idArgs...)
 	if err != nil {
 		return nil, err
 	}
-	var re *regexp.Regexp
-	if useRegex {
-		re, err = regexp.Compile(pattern)
-		if err != nil {
-			return nil, err
-		}
-	}
-	match := func(text string) bool {
-		if re != nil {
-			return re.MatchString(text)
-		}
-		return strings.Contains(text, pattern)
-	}
-	out := []Record{}
-	for _, r := range all {
-		if len(out) >= limit {
-			break
-		}
-		hit := false
-		if scope == "url" || scope == "all" {
-			hit = match(r.URL)
-		}
-		if !hit && (scope == "request" || scope == "all") && r.PostData != "" {
-			hit = match(r.PostData)
-		}
-		if !hit && (scope == "response" || scope == "all") && len(r.Body) > 0 {
-			hit = match(string(r.Body))
-		}
-		if hit {
-			r.Body = nil
-			out = append(out, r)
-		}
-	}
-	return out, nil
+	defer res.Close()
+	return scanSummary(res)
 }
 
-// Clear removes records for one session, or everything when session is empty.
-func (s *Store) Clear(ctx context.Context, session string) error {
-	if session == "" {
-		_, err := s.write.ExecContext(ctx, "DELETE FROM requests")
-		return err
+// summaryColumns excludes the body so list/search never copy large blobs.
+const summaryColumns = `request_id, session_id, appid, url, method, resource_type, status,
+	status_text, mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text`
+
+func scanSummary(rows *sql.Rows) ([]Record, error) {
+	out := []Record{}
+	for rows.Next() {
+		var r Record
+		var failed int
+		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method,
+			&r.ResourceType, &r.Status, &r.StatusText, &r.MimeType, &r.StartedMS,
+			&r.FinishedMS, &r.DurationMS, &r.Bytes, &failed, &r.ErrorText); err != nil {
+			return nil, err
+		}
+		r.Failed = failed != 0
+		out = append(out, r)
 	}
-	_, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE session_id = ?", session)
+	return out, rows.Err()
+}
+
+// Delete removes one request by id.
+func (s *Store) Delete(ctx context.Context, id string) error {
+	_, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE request_id = ?", id)
 	return err
+}
+
+// Clear removes records matching the filters; both empty clears everything.
+func (s *Store) Clear(ctx context.Context, appid, session string) (int64, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	if appid != "" {
+		where = append(where, "appid = ?")
+		args = append(args, appid)
+	}
+	if session != "" {
+		where = append(where, "session_id = ?")
+		args = append(args, session)
+	}
+	res, err := s.write.ExecContext(ctx,
+		"DELETE FROM requests WHERE "+strings.Join(where, " AND "), args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // Cleanup deletes records older than the cutoff.

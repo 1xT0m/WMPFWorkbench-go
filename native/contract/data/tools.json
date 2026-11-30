@@ -543,7 +543,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL 模式，保留 7 天）。记录按 appid + session_id 分类：appid 区分小程序，session_id 区分每次启动；两者都可显式过滤。\nlist 支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed 过滤，sort_by=time|size|status|duration|url 与 order=asc|desc 排序，offset/limit 分页；get 按 request_id 查看详情（include_body 取响应体并缓存、include_post_data 取请求体）；search 支持 scope=url|request|response|all，regex=true 正则，同样可限定 appid；clear 清空当前会话。\n写入走批量队列，队列满会丢弃并计入 dropped，不阻塞调试链路。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。记录按 appid + session_id 分类，两者都可显式过滤，省略时用当前运行的小程序/会话。\nlist：支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed 过滤，sort_by=time|size|status|duration|url、order=asc|desc 排序，offset/limit 分页，返回 total/offset/limit/items（均为摘要，不含 body）；get：按 request_id 返回完整详情（headers/post_data），include_body 时取响应体；search：scope=url|request|response|all，regex=true 用正则，非正则搜索在 SQLite 内完成，不会把大 body 拷进内存；delete：按 request_id 删单条；clear：按 appid（可选 session_id）批量删，必须指定 appid 防止误删。\n响应体会在请求完成后后台自动缓存（仅文本类、<512KB），因此 response 搜索通常可用；写入走批量队列，队列满计入 dropped，不阻塞调试链路。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -555,9 +555,10 @@
             "list",
             "get",
             "search",
+            "delete",
             "clear"
           ],
-          "description": "默认 list"
+          "description": "list 分页查列表；get 查单条详情；search 搜索；delete 删单条；clear 按 appid/session 批量删"
         },
         "url_regex": {
           "type": "string",
@@ -618,7 +619,7 @@
         "limit": {
           "type": "integer",
           "title": "数量",
-          "description": "list 1..500 默认 100；search 1..100 默认 20"
+          "description": "list 1..1000 默认 100；search 1..100 默认 20"
         },
         "request_id": {
           "type": "string",
