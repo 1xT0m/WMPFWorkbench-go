@@ -333,6 +333,78 @@
     }
   },
   {
+    "name": "cdp.breakpoint",
+    "description": "断点调试封装（本引擎实测可用）：set_by_name 按脚本名+行列下断点（自动处理 sourceURL）；set_by_script 按 scriptId+行列下断点；hit 等待命中并返回结构化 callFrames/scopes；step 步进(over/into/out)自动读新位置；inspect 读作用域变量；resume 恢复；list 列出本工具下的断点。\n典型流程：set_by_name(source=<脚本源码>) → hit → inspect → step → resume。注意：断点列表按 CDP 连接隔离，AI 下的断点不会出现在 DevTools 面板；但暂停是共享的，人在 DevTools 里会同步看到暂停和调用栈。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "action": {
+          "type": "string",
+          "title": "操作",
+          "enum": [
+            "set_by_name",
+            "set_by_script",
+            "hit",
+            "step",
+            "inspect",
+            "resume",
+            "list"
+          ],
+          "description": "操作类型"
+        },
+        "name": {
+          "type": "string",
+          "title": "脚本名",
+          "description": "set_by_name 用：脚本名（字母数字_.-），对应 sourceURL"
+        },
+        "source": {
+          "type": "string",
+          "title": "脚本源码",
+          "description": "set_by_name 可选：要执行并命名的 JS 源码"
+        },
+        "script_id": {
+          "type": "string",
+          "title": "脚本 ID",
+          "description": "set_by_script 用：从 cdp_scripts 获取"
+        },
+        "line": {
+          "type": "integer",
+          "title": "行号",
+          "description": "断点行号，默认 0"
+        },
+        "column": {
+          "type": "integer",
+          "title": "列号",
+          "description": "断点列号，默认 0；解析失败时工具会给出可用范围提示"
+        },
+        "direction": {
+          "type": "string",
+          "title": "步进方向",
+          "enum": [
+            "over",
+            "into",
+            "out"
+          ],
+          "description": "step 用，默认 over"
+        },
+        "object_id": {
+          "type": "string",
+          "title": "对象 ID",
+          "description": "inspect 用；省略则读最近一次暂停的第一个 scope"
+        },
+        "wait_ms": {
+          "type": "integer",
+          "title": "等待毫秒",
+          "description": "hit 等待命中时长，默认 2000，范围 0..3000"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
     "name": "cdp_events",
     "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或域前缀列表，例如 [\"Network.*\"] 或 [\"Debugger.paused\"]（断点命中/步进后读 callFrames/scopeChain）。\nsince 省略从最早保留事件读；\"now\" 立即返回当前游标，之后传 next_cursor 续读。游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\nlimit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\nRuntime 已由桥在 setup 时自动 enable；Network/Debugger 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。",
     "inputSchema": {

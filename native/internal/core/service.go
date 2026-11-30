@@ -425,6 +425,9 @@ type Service struct {
 	cdpUA map[string]any
 	// connectionCheck is replaced in tests to fake bridge liveness.
 	connectionCheck func(*cdp.Session) bool
+	// breakpoints manages the cdp.breakpoint tool state (breakpoint ids,
+	// event cursor and pause state). It is independent of CDP connections.
+	breakpoints *BreakpointTool
 }
 
 func New(p app.Paths) *Service {
@@ -472,7 +475,7 @@ func New(p app.Paths) *Service {
 	})
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
-	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}}
+	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool()}
 	svc.Listing = launchClient.ClassifyApp
 	svc.Dynamic = dynamic.New(filepath.Join(p.Data, "desktop", "dynamic"), func() dynamic.CDP {
 		session := svc.current()
@@ -1066,6 +1069,13 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		return out, nil
 	case "cdp_scripts":
 		return s.scripts(ctx, args)
+	case "cdp.breakpoint":
+		tool := s.breakpoints
+		if tool == nil {
+			tool = newBreakpointTool()
+			s.breakpoints = tool
+		}
+		return tool.Call(ctx, s, args)
 	case "cloud_capture.install":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
