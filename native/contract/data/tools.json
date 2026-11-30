@@ -252,7 +252,7 @@
   },
   {
     "name": "cdp_evaluate",
-    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 结果（默认 returnByValue=true）。\n\n    expression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在\n    iframe 里，先取 document.querySelectorAll('iframe')[0].contentWindow 再访问\n    wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\n\n    by_value=false 时返回完整 CDP 结果（对象/函数可拿 objectId，用于 setBreakpointOnFunctionCall 等）。",
+    "description": "在已连接目标求值，返回 CDP Runtime.evaluate 结果（默认 returnByValue=true）。\nexpression 需为单条 JS 表达式；多条语句请包成 IIFE。游戏/小程序的业务上下文在 iframe 里，先取 document.querySelectorAll(\"iframe\")[0].contentWindow 再访问 wx / GameGlobal。异步事件（console、Network）不随本工具返回，请用 cdp_events 读取。\nby_value=false 返回完整 CDP 结果（对象/函数带 objectId）；拿函数 objectId 后可配合 cdp_send 的 Debugger.setBreakpointOnFunctionCall 按函数下断点（本引擎脚本 url 多为空，按 URL 下断点常不可用）。",
     "inputSchema": {
       "properties": {
         "expression": {
@@ -290,7 +290,7 @@
   },
   {
     "name": "cdp_send",
-    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\n\n    Page.getFrameTree 因引擎已确认缺陷被明确拒绝。\n\n    异步事件不随命令返回，请用 cdp_events 读取。Runtime 已由桥自动 enable；Network 等其他域需先发送 *.enable。\n    ",
+    "description": "原生 CDP 透传；cdp_session_id 可把命令路由到 Target.attachToTarget 返回的 flat session。\nPage.getFrameTree 因引擎已确认缺陷被明确拒绝。\n断点/调试可用：Debugger.enable / Debugger.pause / Debugger.resume / Debugger.setBreakpointByUrl / Debugger.setBreakpointOnFunctionCall。本引擎脚本多为内联编译、url 为空，setBreakpointByUrl 常无法命中；更可靠的是 Debugger.pause 强制暂停后用 cdp_events 的 method_filter=[\"Debugger.paused\"] 读取 callFrames / scopeChain，或先用 cdp_evaluate(by_value=false) 拿函数 objectId 再 setBreakpointOnFunctionCall。\n异步事件不随命令返回，请用 cdp_events 读取。Runtime 已由桥自动 enable；Network/Debugger 等其他域需先发送 *.enable。",
     "inputSchema": {
       "properties": {
         "method": {
@@ -334,7 +334,7 @@
   },
   {
     "name": "cdp_events",
-    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或 Network.* 等域前缀列表。\n\n    since 省略从最早保留事件读；now 立即返回当前游标，之后传 next_cursor 续读。\n    游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\n    limit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。\n    gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\n    Runtime 已由桥在 setup 时自动 enable；Network 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。\n    ",
+    "description": "增量读取 CDP 事件，不消费缓存。method_filter 为方法名或域前缀列表，例如 [\"Network.*\"] 或 [\"Debugger.paused\"]（断点命中时读 callFrames/scopeChain）。\nsince 省略从最早保留事件读；\"now\" 立即返回当前游标，之后传 next_cursor 续读。游标绑定本次连接，重连失效；更换过滤条件需从适当的旧游标重读。\nlimit=1..200，wait_ms=0..3000，max_bytes=2048..40000 限制完整 JSON 响应。gap/missed_events 表示缓存淘汰缺口，truncated 表示事件被裁剪。\nRuntime 已由桥在 setup 时自动 enable；Network/Debugger 等其他域仍需先 cdp_send 显式 enable。只返回目标实际发出的事件。",
     "inputSchema": {
       "properties": {
         "method_filter": {
