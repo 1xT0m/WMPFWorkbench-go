@@ -420,6 +420,9 @@ type Service struct {
 	session          *cdp.Session
 	cdpPool          map[string]*cdp.Session
 	activeWS         string
+	// cdpUA caches the user-agent reported by each bridge so a reused
+	// connection can answer cdp_connect without another round-trip.
+	cdpUA map[string]any
 	// connectionCheck is replaced in tests to fake bridge liveness.
 	connectionCheck func(*cdp.Session) bool
 }
@@ -993,10 +996,21 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
+		base := str(args, "base")
 		if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
-			return s.SelectSession(ctx, sid)
+			ws := s.sessionWebsocket(sid)
+			if ws == "" {
+				return map[string]any{"ok": false, "error": "会话未就绪或不存在", "session_id": sid}, nil
+			}
+			base = ws
 		}
-		return s.connect(ctx, str(args, "base"), str(args, "target_substr"))
+		return s.connect(ctx, base, str(args, "target_substr"))
+	case "cdp_select":
+		sid := strings.TrimSpace(str(args, "session_id"))
+		if sid == "" {
+			return map[string]any{"ok": false, "error": "session_id 必填"}, nil
+		}
+		return s.SelectSession(ctx, sid)
 	case "cdp_evaluate":
 		conn := s.connForArgs(ctx, args)
 		if conn == nil {
@@ -1368,6 +1382,20 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 	} else {
 		return nil, errors.New("invalid CDP scheme")
 	}
+	// cdp_connect is idempotent: if this bridge is already connected and
+	// healthy, reuse it instead of redialing and tearing down live CDP state
+	// (scripts, Network domains, event buffer). Only mark it active.
+	s.mu.Lock()
+	existing := s.cdpPool[ws]
+	cachedUA := s.cdpUA[ws]
+	s.mu.Unlock()
+	if existing != nil && s.reusable(ctx, existing) {
+		s.mu.Lock()
+		s.activeWS = ws
+		s.session = existing
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "target": target, "version": cachedUA, "reused": true}, nil
+	}
 	conn, err := cdp.Dial(ctx, ws)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "CDP 连接失败"}, nil
@@ -1377,21 +1405,25 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 		conn.Close()
 		return nil, err
 	}
+	var response map[string]any
+	json.Unmarshal(version, &response)
+	result, _ := response["result"].(map[string]any)
 	s.mu.Lock()
 	if s.cdpPool == nil {
 		s.cdpPool = map[string]*cdp.Session{}
 	}
+	if s.cdpUA == nil {
+		s.cdpUA = map[string]any{}
+	}
 	previous := s.cdpPool[ws]
 	s.cdpPool[ws] = conn
+	s.cdpUA[ws] = result["value"]
 	s.activeWS = ws
 	s.session = conn
 	s.mu.Unlock()
 	if previous != nil && previous != conn {
 		previous.Close()
 	}
-	var response map[string]any
-	json.Unmarshal(version, &response)
-	result, _ := response["result"].(map[string]any)
 	return map[string]any{"ok": true, "target": target, "version": result["value"]}, nil
 }
 func (s *Service) scripts(ctx context.Context, args map[string]any) (any, error) {

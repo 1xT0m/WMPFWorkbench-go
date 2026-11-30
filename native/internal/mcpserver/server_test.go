@@ -37,7 +37,11 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 	}
 	defer cs.Close()
 	list, err := cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 40 {
+	catalog, _, catErr := contract.Catalog()
+	if catErr != nil {
+		t.Fatal(catErr)
+	}
+	if err != nil || len(list.Tools) != len(catalog) {
 		t.Fatalf("tools: %+v %v", list, err)
 	}
 	frozen, _, _ := contract.Catalog()
@@ -66,7 +70,7 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 	}
 	c.Config.Update(ctx, map[string]any{"disabled_tools": []string{"index"}})
 	list, err = cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 39 {
+	if err != nil || len(list.Tools) != len(catalog)-1 {
 		t.Fatalf("policy list %+v %v", list, err)
 	}
 	result, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "index"})

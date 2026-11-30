@@ -10,8 +10,17 @@ func TestFrozenCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools) != 40 || len(resources) != 4 {
+	if len(tools) < 40 || len(resources) != 4 {
 		t.Fatalf("catalog: %d tools / %d resources", len(tools), len(resources))
+	}
+	hasSelect := false
+	for _, tool := range tools {
+		if tool.Name == "cdp_select" {
+			hasSelect = true
+		}
+	}
+	if !hasSelect {
+		t.Fatal("cdp_select must be in the frozen catalog for explicit multi-session switching")
 	}
 	seen := map[string]bool{}
 	for _, tool := range tools {

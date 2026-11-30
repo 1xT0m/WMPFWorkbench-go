@@ -75,7 +75,7 @@ func TestSelectSessionDropsDeadBridge(t *testing.T) {
 	}
 }
 
-func TestCDPConnectSessionIDSwitchesInsteadOfDial(t *testing.T) {
+func TestCDPConnectSessionIDConnectsWithoutDial(t *testing.T) {
 	conn1 := &cdp.Session{}
 	conn2 := &cdp.Session{}
 	s := &Service{
@@ -96,8 +96,8 @@ func TestCDPConnectSessionIDSwitchesInsteadOfDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := out.(map[string]any)
-	if m["reused"] != true || m["cdp_websocket"] != "ws://127.0.0.1:62002" {
-		t.Fatalf("switch result=%#v", m)
+	if m["reused"] != true || m["ok"] != true {
+		t.Fatalf("connect result=%#v", m)
 	}
 	if s.current() != conn2 {
 		t.Fatal("active session was not switched")

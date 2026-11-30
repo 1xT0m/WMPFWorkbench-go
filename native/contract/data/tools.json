@@ -208,7 +208,7 @@
   },
   {
     "name": "cdp_connect",
-    "description": "连接 CDP 目标并缓存会话。带 session_id 时直接切换到该会话的连接（连接池里有就复用，不关闭其他会话的桥；二跳会话按 cdp_port 重建 ws）；省略 session_id 时用 base 连接，base 也省略则连当前活动会话。多会话各有端口（如 62000/62001），切换后 CDP 命令作用于新会话。target_substr 仅在 HTTP 发现地址时生效。",
+    "description": "连接 CDP 目标并缓存会话（幂等）。已连接且可用的桥直接复用，不重拨、不打断当前调试状态；带 session_id 时连接/复用该会话的桥，仅把它设为活动；不带 session_id 时连接 base，base 也省略则连接当前活动会话。要显式切换活动会话请用 cdp_select。target_substr 仅在 HTTP 发现地址时生效。",
     "inputSchema": {
       "properties": {
         "target_substr": {
@@ -224,12 +224,30 @@
         },
         "session_id": {
           "type": "string",
-          "description": "运行会话 ID；提供时直接切换 CDP 到该会话（不重连其他桥）",
+          "description": "运行会话 ID；提供时连接/复用该会话的桥并设为活动（不重拨已连接的桥）",
           "title": "会话 ID"
         }
       },
       "title": "参数",
       "type": "object"
+    }
+  },
+  {
+    "name": "cdp_select",
+    "description": "显式切换活动 CDP 会话：把后续 CDP 命令路由到指定 session_id 的桥。连接池里有可用连接就复用（reused=true），不关闭其他会话的桥；二跳会话按 cdp_port 重建 ws。若该会话调试桥已关闭则返回 ok=false，不会静默切到其他会话。与 cdp_connect 的区别：connect 只连接/复用，select 是明确的多会话切换操作。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "title": "会话 ID",
+          "description": "必填：要切换到的运行会话 ID（来自 runtime_status）"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
     }
   },
   {
