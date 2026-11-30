@@ -47,6 +47,34 @@ func TestSessionWebsocketFallsBackToCDPPort(t *testing.T) {
 	}
 }
 
+func TestSelectSessionDropsDeadBridge(t *testing.T) {
+	dead := &cdp.Session{}
+	s := &Service{
+		Runtime: &sessionRuntime{rows: []map[string]any{
+			{"session_id": "s-dead", "cdp_websocket": "ws://127.0.0.1:62999", "state": "running"},
+		}},
+		cdpPool:         map[string]*cdp.Session{"ws://127.0.0.1:62999": dead},
+		session:         dead,
+		activeWS:        "ws://127.0.0.1:62999",
+		connectionCheck: func(*cdp.Session) bool { return false },
+	}
+	out, err := s.SelectSession(context.Background(), "s-dead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["reused"] == true {
+		t.Fatalf("dead bridge must not be reused: %#v", out)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, still := s.cdpPool["ws://127.0.0.1:62999"]; still {
+		t.Fatal("dead connection stayed in the pool")
+	}
+	if s.session == dead {
+		t.Fatal("dead connection stayed active")
+	}
+}
+
 func TestCDPConnectSessionIDSwitchesInsteadOfDial(t *testing.T) {
 	conn1 := &cdp.Session{}
 	conn2 := &cdp.Session{}
@@ -59,8 +87,9 @@ func TestCDPConnectSessionIDSwitchesInsteadOfDial(t *testing.T) {
 			"ws://127.0.0.1:62001": conn1,
 			"ws://127.0.0.1:62002": conn2,
 		},
-		session:  conn1,
-		activeWS: "ws://127.0.0.1:62001",
+		session:         conn1,
+		activeWS:        "ws://127.0.0.1:62001",
+		connectionCheck: func(*cdp.Session) bool { return true },
 	}
 	out, err := s.Call(context.Background(), "cdp_connect", map[string]any{"session_id": "s2"})
 	if err != nil {

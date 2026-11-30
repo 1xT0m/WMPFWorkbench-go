@@ -68,7 +68,22 @@ func (s *Session) pump() {
 		}
 	}
 }
-func (s *Session) Close() { s.once.Do(func() { close(s.done); s.Buffer.Close(); s.ws.Close() }) }
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		if s.Buffer != nil {
+			s.Buffer.Close()
+		}
+		if s.ws != nil {
+			s.ws.Close()
+		}
+	})
+}
 func (s *Session) Send(ctx context.Context, method string, params any, sessionID string) (json.RawMessage, error) {
 	select {
 	case <-s.done:

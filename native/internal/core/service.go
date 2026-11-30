@@ -420,6 +420,8 @@ type Service struct {
 	session          *cdp.Session
 	cdpPool          map[string]*cdp.Session
 	activeWS         string
+	// connectionCheck is replaced in tests to fake bridge liveness.
+	connectionCheck func(*cdp.Session) bool
 }
 
 func New(p app.Paths) *Service {
@@ -577,11 +579,22 @@ func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any
 	}
 	s.mu.Lock()
 	existing := s.cdpPool[ws]
-	if existing != nil {
+	if existing != nil && s.reusable(ctx, existing) {
 		s.activeWS = ws
 		s.session = existing
 		s.mu.Unlock()
 		return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
+	}
+	if existing != nil {
+		// The pooled bridge is dead (for example a two-hop session whose
+		// launcher closed). Drop it so the switch reports the real state
+		// instead of silently landing on a closed connection.
+		existing.Close()
+		delete(s.cdpPool, ws)
+		if s.session == existing {
+			s.session = nil
+			s.activeWS = ""
+		}
 	}
 	s.mu.Unlock()
 	res, err := s.connect(ctx, ws, "")
@@ -594,6 +607,22 @@ func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any
 		return m, nil
 	}
 	return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws}, nil
+}
+
+// reusable reports whether a pooled connection can be switched to. It is a
+// method so tests can stub liveness via connectionCheck.
+func (s *Service) reusable(ctx context.Context, conn *cdp.Session) bool {
+	if conn == nil {
+		return false
+	}
+	if s.connectionCheck != nil {
+		return s.connectionCheck(conn)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	_, err := conn.Send(probeCtx, "Runtime.evaluate",
+		map[string]any{"expression": "1", "returnByValue": true}, "")
+	return err == nil
 }
 
 func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
