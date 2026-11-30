@@ -208,6 +208,38 @@ func TestNetDBSearchBodyStaysInSQL(t *testing.T) {
 	}
 }
 
+func TestNetDBLargeBodyGoesToFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := netdb.Open(filepath.Join(dir, "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	big := make([]byte, 3<<20) // 3MB, above the 2MB inline limit
+	for i := range big {
+		big[i] = byte(i % 251)
+	}
+	store.Enqueue(&netdb.Record{RequestID: "big", SessionID: "s", AppID: "wxA",
+		URL: "https://a/big", Method: "POST", StartedMS: 1, Body: big, BodyKind: "binary"})
+	store.Flush(3 * time.Second)
+	ctx := context.Background()
+	rec, err := store.Get(ctx, "big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Body) != len(big) {
+		t.Fatalf("round-tripped body len=%d want %d", len(rec.Body), len(big))
+	}
+	if rec.BodyFile == "" {
+		t.Fatal("large body should be externalised to a file")
+	}
+	for i := 0; i < len(big); i += 4096 {
+		if rec.Body[i] != big[i] {
+			t.Fatalf("body mismatch at %d", i)
+		}
+	}
+}
+
 func TestNetDBEnqueueDropsWhenFull(t *testing.T) {
 	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
 	if err != nil {

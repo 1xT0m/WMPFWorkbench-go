@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -96,6 +98,8 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return n.get(ctx, svc, store, args)
 	case "search":
 		return n.search(ctx, svc, store, args)
+	case "body":
+		return n.body(ctx, svc, store, args)
 	case "clear":
 		appid := sessionOr(args, n.appid)
 		session := str(args, "session_id")
@@ -187,10 +191,29 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 			rec.RequestHeaders = netdb.HeadersJSON(r["headers"])
 			if pd, ok := r["postData"].(string); ok {
 				rec.PostData = pd
+				rec.ReqBody = []byte(pd)
+				rec.ReqKind = bodyKind(rec.ReqBody, firstHeader(rec.RequestHeaders, "content-type"))
+				rec.ReqSize = int64(len(rec.ReqBody))
+			}
+			// postDataEntries carries base64-encoded chunks, which is the only
+			// way to recover binary request bodies that postData mangles.
+			if entries, ok := r["postDataEntries"].([]any); ok {
+				if raw := joinPostDataEntries(entries); len(raw) > 0 {
+					rec.ReqBody = raw
+					rec.ReqKind = bodyKind(raw, firstHeader(rec.RequestHeaders, "content-type"))
+					rec.ReqSize = int64(len(raw))
+					if rec.PostData == "" {
+						rec.PostData = string(raw)
+					}
+				}
 			}
 		}
 		if t, ok := params["type"].(string); ok {
 			rec.ResourceType = t
+		}
+		// A redirect reuses the requestId; count how many times it restarted.
+		if _, ok := params["redirectResponse"]; ok && rec.URL != "" {
+			rec.RedirectIndex++
 		}
 		rec.StartedMS = now
 	case "Network.responseReceived":
@@ -289,15 +312,20 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store,
 	out := map[string]any{"ok": true, "request": recordDetail(rec)}
 	includeBody := boolArg(args, "include_body")
 	if includeBody && len(rec.Body) == 0 {
-		if body, err := n.fetchResponseBody(ctx, svc, id); err == nil {
-			rec.Body = []byte(body)
+		if body, isBase64, err := n.fetchResponseBodyRaw(ctx, svc, id); err == nil {
+			rec.Body = body
+			rec.BodyKind = bodyKind(body, rec.MimeType)
+			if isBase64 && rec.BodyKind == "text" {
+				rec.BodyKind = "binary"
+			}
+			rec.BodySize = int64(len(rec.Body))
 			store.Enqueue(rec) // cache the body in SQLite for later searches
 		} else {
 			out["response_body_error"] = err.Error()
 		}
 	}
 	if includeBody {
-		out["response_body"] = string(rec.Body)
+		out["response_body"] = previewBody(rec.Body, rec.MimeType, rec.BodyKind, 256, 256)
 	}
 	if boolArg(args, "include_post_data") && rec.PostData == "" {
 		if data, err := n.fetchPostData(ctx, svc, id); err == nil {
@@ -348,19 +376,16 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 		"note": "response 搜索只覆盖已缓存响应体的请求；用 get?include_body=true 先缓存"}, nil
 }
 
-// shouldCacheBody limits background body capture to small textual payloads so
-// response-body search works without pulling megabytes off the wire.
+// shouldCacheBody captures both text and binary payloads up to the limit so
+// binary previews and body ranges work without a live runtime.
 func shouldCacheBody(rec *netdb.Record) bool {
-	if rec == nil || rec.Bytes > 512*1024 {
+	if rec == nil {
 		return false
 	}
-	mime := strings.ToLower(rec.MimeType)
-	for _, key := range []string{"json", "text", "javascript", "xml", "html", "x-www-form-urlencoded"} {
-		if strings.Contains(mime, key) {
-			return true
-		}
+	if rec.Bytes > 8*1024*1024 {
+		return false
 	}
-	return false
+	return true
 }
 
 // bodyWorker caches response bodies in the background with bounded concurrency.
@@ -373,21 +398,195 @@ func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
 		sem <- struct{}{}
 		go func(id string) {
 			defer func() { <-sem }()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
 			rec, err := store.Get(ctx, id)
 			if err != nil || len(rec.Body) > 0 {
 				return
 			}
-			body, err := n.fetchResponseBody(ctx, svc, id)
-			if err != nil || len(body) > 512*1024 {
+			body, isBase64, err := n.fetchResponseBodyRaw(ctx, svc, id)
+			if err != nil {
 				return
 			}
-			rec.Body = []byte(body)
+			if len(body) > 8*1024*1024 {
+				body = body[:8*1024*1024]
+				rec.BodyTruncated = true
+			}
+			rec.Body = body
+			rec.BodyKind = bodyKind(body, rec.MimeType)
+			rec.BodySize = int64(len(body))
+			if isBase64 && rec.BodyKind == "text" {
+				rec.BodyKind = "binary"
+			}
 			store.Enqueue(rec)
 			n.caching.Add(1)
 		}(id)
 	}
+}
+
+// fetchResponseBodyRaw returns bytes and whether the runtime reported base64.
+func (n *NetworkTool) fetchResponseBodyRaw(ctx context.Context, svc *Service, id string) ([]byte, bool, error) {
+	result, err := sendDebugger(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
+	if err != nil {
+		return nil, false, err
+	}
+	body, _ := result["body"].(string)
+	isBase64, _ := result["base64Encoded"].(bool)
+	if isBase64 {
+		decoded, derr := base64Decode(body)
+		if derr != nil {
+			return []byte(body), true, nil
+		}
+		return decoded, true, nil
+	}
+	return []byte(body), false, nil
+}
+
+// body returns a byte range, a line range, or a head/tail preview of one side
+// of a request. Binary payloads are rendered as hex so nothing is hidden.
+func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
+	id := strings.TrimSpace(str(args, "request_id"))
+	if id == "" {
+		return map[string]any{"ok": false, "error": "request_id 必填（从 list/search 获取）"}, nil
+	}
+	side := strings.ToLower(strings.TrimSpace(str(args, "side")))
+	if side == "" {
+		side = "response"
+	}
+	if side != "request" && side != "response" {
+		return map[string]any{"ok": false, "error": "side 只能是 request 或 response"}, nil
+	}
+	if conn := svc.current(); conn != nil {
+		n.collect(ctx, conn, store, n.session)
+	}
+	store.Flush(2 * time.Second)
+	rec, err := store.Get(ctx, id)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "未找到该 request_id: " + err.Error()}, nil
+	}
+	data := rec.Body
+	mime := rec.MimeType
+	kind := rec.BodyKind
+	truncated := rec.BodyTruncated
+	if side == "request" {
+		data = rec.ReqBody
+		mime = firstHeader(rec.RequestHeaders, "content-type")
+		kind = rec.ReqKind
+		truncated = rec.ReqTruncated
+	}
+	// Fetch lazily when this side was not cached yet.
+	if len(data) == 0 {
+		if side == "response" {
+			if raw, ferr := n.fetchResponseBody(ctx, svc, id); ferr == nil {
+				data = []byte(raw)
+			}
+		} else if rec.PostData != "" {
+			data = []byte(rec.PostData)
+		}
+	}
+	if len(data) == 0 {
+		return map[string]any{"ok": false, "error": "该侧没有可用的 body（未响应、未缓存或运行时已释放）",
+			"request_id": id, "side": side, "truncated": truncated}, nil
+	}
+	if kind == "" {
+		kind = bodyKind(data, mime)
+	}
+	out := map[string]any{"ok": true, "request_id": id, "side": side, "kind": kind,
+		"size": len(data), "truncated": truncated}
+	if mime != "" {
+		out["content_type"] = mime
+	}
+	if magic := magicOf(data); magic != "" {
+		out["magic"] = magic
+	}
+
+	// Line range mode (text only).
+	if lines, ok := args["lines"].([]any); ok && len(lines) == 2 {
+		start := intValue(lines[0])
+		end := intValue(lines[1])
+		pretty := boolArg(args, "pretty")
+		text, hasMore, err := sliceByLines(data, start, end, pretty)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		out["lines"] = []any{start, end}
+		out["pretty"] = pretty
+		out["content"] = text
+		out["has_more"] = hasMore
+		return out, nil
+	}
+
+	// Byte range mode.
+	if _, ok := args["offset"]; ok {
+		offset := integer(args, "offset")
+		length := integer(args, "length")
+		if length < 1 || length > 1024*1024 {
+			length = 4096
+		}
+		chunk, hasMore := sliceByBytes(data, offset, length)
+		out["offset"] = offset
+		out["length"] = len(chunk)
+		out["has_more"] = hasMore
+		if kind == "text" {
+			out["content"] = string(chunk)
+		} else {
+			out["hex"] = hexLines(chunk, offset)
+		}
+		return out, nil
+	}
+
+	// Default: head/tail preview.
+	for k, v := range previewBody(data, mime, kind, 128, 128) {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// firstHeader looks up a header value from the stored JSON header map.
+func firstHeader(headersJSON, name string) string {
+	if headersJSON == "" {
+		return ""
+	}
+	var headers map[string]any
+	if err := jsonUnmarshal(headersJSON, &headers); err != nil {
+		return ""
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			if s, ok := v.(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func jsonUnmarshal(text string, out any) error {
+	return json.Unmarshal([]byte(text), out)
+}
+
+// joinPostDataEntries decodes request.postDataEntries (base64 chunks) back into
+// raw bytes. Each entry is {bytes: "<base64>"}.
+func joinPostDataEntries(entries []any) []byte {
+	var out []byte
+	for _, item := range entries {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		encoded, _ := entry["bytes"].(string)
+		if encoded == "" {
+			continue
+		}
+		if raw, err := base64.StdEncoding.DecodeString(encoded); err == nil {
+			out = append(out, raw...)
+		}
+	}
+	return out
+}
+
+func base64Decode(text string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(text)
 }
 
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {
@@ -461,5 +660,19 @@ func recordDetail(r *netdb.Record) map[string]any {
 	if r.ErrorText != "" {
 		out["error"] = r.ErrorText
 	}
+	// Symmetric body metadata so callers can see both sides without fetching.
+	out["request_body"] = bodyMeta(r.ReqKind, r.ReqSize, r.ReqTruncated, r.ReqFile != "")
+	out["response_body"] = bodyMeta(r.BodyKind, r.BodySize, r.BodyTruncated, r.BodyFile != "")
+	out["redirect_index"] = r.RedirectIndex
 	return out
+}
+
+func bodyMeta(kind string, size int64, truncated, external bool) map[string]any {
+	if kind == "" && size == 0 {
+		return map[string]any{"kind": "none"}
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	return map[string]any{"kind": kind, "size": size, "truncated": truncated, "external": external}
 }

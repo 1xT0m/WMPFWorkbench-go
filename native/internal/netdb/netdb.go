@@ -19,7 +19,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Record is one captured request/response pair.
+// Record is one captured request/response pair. A response may be absent
+// (failed or cancelled request), so the response fields stay empty.
 type Record struct {
 	RequestID       string `json:"request_id"`
 	SessionID       string `json:"session_id"`
@@ -39,7 +40,24 @@ type Record struct {
 	PostData        string `json:"post_data,omitempty"`
 	RequestHeaders  string `json:"-"`
 	ResponseHeaders string `json:"-"`
-	Body            []byte `json:"-"`
+
+	// Request body channel.
+	ReqBody      []byte `json:"-"`
+	ReqKind      string `json:"-"`
+	ReqSize      int64  `json:"-"`
+	ReqTruncated bool   `json:"-"`
+	ReqFile      string `json:"-"`
+
+	// Response body channel.
+	Body          []byte `json:"-"`
+	BodyKind      string `json:"-"`
+	BodySize      int64  `json:"-"`
+	BodyTruncated bool   `json:"-"`
+	BodyFile      string `json:"-"`
+
+	// Redirect chain index: 0 for the first request of a requestId, 1+ after a
+	// 3xx redirect reuses the same id.
+	RedirectIndex int `json:"-"`
 }
 
 const schemaSQL = `
@@ -62,7 +80,17 @@ CREATE TABLE IF NOT EXISTS requests (
   post_data        TEXT,
   request_headers  TEXT,
   response_headers TEXT,
-  body             BLOB
+  body             BLOB,
+  req_body         BLOB,
+  req_kind         TEXT,
+  req_size         INTEGER,
+  req_truncated    INTEGER DEFAULT 0,
+  req_file         TEXT,
+  body_kind        TEXT,
+  body_size        INTEGER,
+  body_truncated   INTEGER DEFAULT 0,
+  body_file        TEXT,
+  redirect_index   INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_req_started ON requests(session_id, started_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_req_appid_started ON requests(appid, started_ms DESC);
@@ -73,12 +101,13 @@ CREATE INDEX IF NOT EXISTS idx_req_method  ON requests(session_id, method);
 
 // Store owns two pools over the same file: one for writes, several for reads.
 type Store struct {
-	write *sql.DB
-	read  *sql.DB
-	ch    chan *Record
-	done  chan struct{}
-	once  sync.Once
-	wg    sync.WaitGroup
+	write     *sql.DB
+	read      *sql.DB
+	ch        chan *Record
+	done      chan struct{}
+	once      sync.Once
+	wg        sync.WaitGroup
+	bodiesDir string
 
 	dropped atomic.Uint64
 	written atomic.Uint64
@@ -107,7 +136,25 @@ func Open(path string) (*Store, error) {
 	}
 	// Older databases predate the appid column; add it without losing data.
 	_, _ = write.ExecContext(ctx, "ALTER TABLE requests ADD COLUMN appid TEXT NOT NULL DEFAULT ''")
-	s := &Store{write: write, read: read, ch: make(chan *Record, 4096), done: make(chan struct{})}
+	// Body-channel metadata added later; ignore "duplicate column" errors.
+	for _, ddl := range []string{
+		"ALTER TABLE requests ADD COLUMN req_body BLOB",
+		"ALTER TABLE requests ADD COLUMN req_kind TEXT",
+		"ALTER TABLE requests ADD COLUMN req_size INTEGER",
+		"ALTER TABLE requests ADD COLUMN req_truncated INTEGER DEFAULT 0",
+		"ALTER TABLE requests ADD COLUMN req_file TEXT",
+		"ALTER TABLE requests ADD COLUMN body_kind TEXT",
+		"ALTER TABLE requests ADD COLUMN body_size INTEGER",
+		"ALTER TABLE requests ADD COLUMN body_truncated INTEGER DEFAULT 0",
+		"ALTER TABLE requests ADD COLUMN body_file TEXT",
+		"ALTER TABLE requests ADD COLUMN redirect_index INTEGER DEFAULT 0",
+	} {
+		_, _ = write.ExecContext(ctx, ddl)
+	}
+	bodiesDir := filepath.Join(filepath.Dir(path), "bodies")
+	_ = os.MkdirAll(bodiesDir, 0o755)
+	s := &Store{write: write, read: read, ch: make(chan *Record, 4096),
+		done: make(chan struct{}), bodiesDir: bodiesDir}
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
@@ -259,8 +306,10 @@ func (s *Store) flush(pending map[string]*Record) {
 	stmt, err := tx.Prepare(`INSERT INTO requests(
 		request_id, session_id, appid, url, method, resource_type, status, status_text,
 		mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
-		post_data, request_headers, response_headers, body
-	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		post_data, request_headers, response_headers, body,
+		req_body, req_kind, req_size, req_truncated, req_file,
+		body_kind, body_size, body_truncated, body_file, redirect_index
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(request_id) DO UPDATE SET
 		appid=excluded.appid,
 		url=excluded.url, method=excluded.method, resource_type=excluded.resource_type,
@@ -269,7 +318,11 @@ func (s *Store) flush(pending map[string]*Record) {
 		duration_ms=excluded.duration_ms, bytes=excluded.bytes, failed=excluded.failed,
 		error_text=excluded.error_text, post_data=excluded.post_data,
 		request_headers=excluded.request_headers, response_headers=excluded.response_headers,
-		body=excluded.body`)
+		body=excluded.body, req_body=excluded.req_body, req_kind=excluded.req_kind,
+		req_size=excluded.req_size, req_truncated=excluded.req_truncated, req_file=excluded.req_file,
+		body_kind=excluded.body_kind, body_size=excluded.body_size,
+		body_truncated=excluded.body_truncated, body_file=excluded.body_file,
+		redirect_index=excluded.redirect_index`)
 	if err != nil {
 		_ = tx.Rollback()
 		s.dropped.Add(uint64(len(pending)))
@@ -277,10 +330,14 @@ func (s *Store) flush(pending map[string]*Record) {
 	}
 	count := 0
 	for _, r := range pending {
+		reqBlob, reqFile, reqSize, reqTrunc := s.prepareBody(r.RequestID, "req", r.ReqBody, r.ReqTruncated)
+		respBlob, respFile, respSize, respTrunc := s.prepareBody(r.RequestID, "resp", r.Body, r.BodyTruncated)
 		if _, err := stmt.Exec(
 			r.RequestID, r.SessionID, r.AppID, r.URL, r.Method, r.ResourceType, r.Status, r.StatusText,
 			r.MimeType, r.StartedMS, r.FinishedMS, r.DurationMS, r.Bytes, boolInt(r.Failed),
-			r.ErrorText, r.PostData, r.RequestHeaders, r.ResponseHeaders, r.Body,
+			r.ErrorText, r.PostData, r.RequestHeaders, r.ResponseHeaders, respBlob,
+			reqBlob, r.ReqKind, reqSize, boolInt(reqTrunc), reqFile,
+			r.BodyKind, respSize, boolInt(respTrunc), respFile, r.RedirectIndex,
 		); err != nil {
 			continue
 		}
@@ -292,6 +349,48 @@ func (s *Store) flush(pending map[string]*Record) {
 		return
 	}
 	s.written.Add(uint64(count))
+}
+
+// maxInlineBody keeps large payloads out of the BLOB column; they go to files
+// under bodiesDir so SQLite pages stay compact.
+const maxInlineBody = 2 << 20 // 2MB
+
+// prepareBody decides between an inline BLOB and an external file.
+func (s *Store) prepareBody(id, side string, data []byte, truncated bool) (blob []byte, file string, size int64, outTruncated bool) {
+	if len(data) == 0 {
+		return nil, "", 0, truncated
+	}
+	size = int64(len(data))
+	if len(data) <= maxInlineBody {
+		return data, "", size, truncated
+	}
+	if s.bodiesDir == "" {
+		// No body directory: keep the head so the record is still useful.
+		return data[:maxInlineBody], "", size, true
+	}
+	path := filepath.Join(s.bodiesDir, id+"."+side)
+	if err := writeFileAtomic(path, data); err != nil {
+		return data[:maxInlineBody], "", size, true
+	}
+	return nil, path, size, truncated
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// readBody resolves the full body, loading the external file when present.
+func (s *Store) readBody(blob []byte, file string) []byte {
+	if file != "" {
+		if data, err := os.ReadFile(file); err == nil {
+			return data
+		}
+	}
+	return blob
 }
 
 func boolInt(v bool) int {
@@ -385,14 +484,14 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 		return nil, 0, err
 	}
 	order := orderClause(q.SortBy, q.Desc)
-	query := "SELECT " + columns + " FROM requests WHERE " + clause + " " + order + " LIMIT ? OFFSET ?"
+	query := "SELECT " + summaryColumns + " FROM requests WHERE " + clause + " " + order + " LIMIT ? OFFSET ?"
 	args = append(args, q.Limit, q.Offset)
 	rows, err := s.read.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
-	out, err := scanRecords(rows)
+	out, err := scanSummary(rows)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -433,22 +532,29 @@ func orderClause(sortBy string, desc bool) string {
 
 const columns = `request_id, session_id, appid, url, method, resource_type, status, status_text,
 	mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
-	post_data, request_headers, response_headers, body`
+	post_data, request_headers, response_headers, body,
+	req_body, req_kind, req_size, req_truncated, req_file,
+	body_kind, body_size, body_truncated, body_file, redirect_index`
 
 func scanRecords(rows *sql.Rows) ([]Record, error) {
 	out := []Record{}
 	for rows.Next() {
 		var r Record
-		var failed int
-		var body []byte
+		var failed, reqTrunc, bodyTrunc int
+		var body, reqBody []byte
 		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 			&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 			&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
-			&r.ResponseHeaders, &body); err != nil {
+			&r.ResponseHeaders, &body,
+			&reqBody, &r.ReqKind, &r.ReqSize, &reqTrunc, &r.ReqFile,
+			&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex); err != nil {
 			return nil, err
 		}
 		r.Failed = failed != 0
+		r.ReqTruncated = reqTrunc != 0
+		r.BodyTruncated = bodyTrunc != 0
 		r.Body = body
+		r.ReqBody = reqBody
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -458,16 +564,28 @@ func scanRecords(rows *sql.Rows) ([]Record, error) {
 func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 	row := s.read.QueryRowContext(ctx, "SELECT "+columns+" FROM requests WHERE request_id = ?", id)
 	var r Record
-	var failed int
-	var body []byte
+	var failed, reqTrunc, bodyTrunc int
+	var body, reqBody []byte
 	if err := row.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method, &r.ResourceType,
 		&r.Status, &r.StatusText, &r.MimeType, &r.StartedMS, &r.FinishedMS, &r.DurationMS,
 		&r.Bytes, &failed, &r.ErrorText, &r.PostData, &r.RequestHeaders,
-		&r.ResponseHeaders, &body); err != nil {
+		&r.ResponseHeaders, &body,
+		&reqBody, &r.ReqKind, &r.ReqSize, &reqTrunc, &r.ReqFile,
+		&r.BodyKind, &r.BodySize, &bodyTrunc, &r.BodyFile, &r.RedirectIndex); err != nil {
 		return nil, err
 	}
 	r.Failed = failed != 0
-	r.Body = body
+	r.ReqTruncated = reqTrunc != 0
+	r.BodyTruncated = bodyTrunc != 0
+	// Resolve externalised payloads transparently.
+	r.Body = s.readBody(body, r.BodyFile)
+	r.ReqBody = s.readBody(reqBody, r.ReqFile)
+	if r.BodySize == 0 && len(r.Body) > 0 {
+		r.BodySize = int64(len(r.Body))
+	}
+	if r.ReqSize == 0 && len(r.ReqBody) > 0 {
+		r.ReqSize = int64(len(r.ReqBody))
+	}
 	return &r, nil
 }
 
