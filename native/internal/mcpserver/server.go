@@ -28,6 +28,53 @@ func result(value any, err error) *mcp.CallToolResult {
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}, StructuredContent: structured}
 }
+// shapeSearchTool rewrites the search tool's description and source enum for
+// the current capability set. Without the sidecar the wechat option must not
+// appear at all, so an agent never tries a source that cannot exist.
+func shapeSearchTool(tool contract.Tool, wechatReady bool) contract.Tool {
+	var raw map[string]any
+	if json.Unmarshal(tool.InputSchema, &raw) != nil {
+		return tool
+	}
+	props, _ := raw["properties"].(map[string]any)
+	if props == nil {
+		return tool
+	}
+	source, _ := props["source"].(map[string]any)
+	if source == nil {
+		return tool
+	}
+	if wechatReady {
+		source["enum"] = []any{"wechat", "yyb", "offline", "online", "local"}
+		source["default"] = "wechat"
+		source["description"] = "wechat=微信同源接口（默认，需 wx-search.exe）；yyb/online=应用宝；offline/local=本机索引"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\n" +
+			"source 可选三种来源（不存在自动回退）：\n" +
+			"  wechat  — 微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致；默认来源。\n" +
+			"            该接口有服务端风控，避免高频调用。\n" +
+			"  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话。\n" +
+			"  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n\n" +
+			"limit 是本次返回的裁剪数量，不是服务端分页大小（微信接口固定最多 50 条）。\n" +
+			"注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；" +
+			"在线搜索命中的 appid 不保证能直接独立启动。"
+	} else {
+		source["enum"] = []any{"yyb", "offline", "online", "local"}
+		source["default"] = "yyb"
+		source["description"] = "yyb/online=应用宝；offline/local=本机索引"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\n" +
+			"source 可选两种来源：\n" +
+			"  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话；默认来源。\n" +
+			"  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n\n" +
+			"limit 是本次返回的裁剪数量，不是服务端分页大小。\n" +
+			"注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；" +
+			"在线搜索命中的 appid 不保证能直接独立启动。"
+	}
+	if encoded, err := json.Marshal(raw); err == nil {
+		tool.InputSchema = encoded
+	}
+	return tool
+}
+
 func retired(name string) string {
 	switch name {
 	case "source_export", "dump_source", "dump_source_via_cdp":
@@ -44,9 +91,14 @@ func New(c *core.Service) (*mcp.Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The wechat source only exists when the optional sidecar is installed.
+	wechatReady := c != nil && c.WechatSearchAvailable()
 	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{HasTools: true, HasResources: true})
 	for _, frozen := range tools {
 		tool := frozen
+		if tool.Name == "search_mini_programs" {
+			tool = shapeSearchTool(tool, wechatReady)
+		}
 		var schema jsonschema.Schema
 		if err = json.Unmarshal(tool.InputSchema, &schema); err != nil {
 			return nil, err

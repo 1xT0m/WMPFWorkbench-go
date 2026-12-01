@@ -710,12 +710,14 @@ func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Ses
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
 
-// searchMiniPrograms dispatches to one of four backends:
+// searchMiniPrograms dispatches to one of three backends:
 //
 //	wechat  — WeChat's own pcmsgchannel service via the local wx-search sidecar
 //	yyb     — 应用宝 online search (needs a pcyyb session)
 //	offline — the local package index
-//	auto    — wechat when the sidecar exists, otherwise yyb
+//
+// wechat is never used implicitly: without the sidecar the call fails loudly
+// instead of silently falling back, so callers always know which service ran.
 func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (any, error) {
 	keyword := str(args, "keyword")
 	limit := integer(args, "limit")
@@ -723,7 +725,8 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 		limit = 30
 	}
 	source := strings.ToLower(strings.TrimSpace(str(args, "source")))
-	if source == "" || source == "auto" {
+	if source == "" {
+		// Wechat is the preferred source when installed; otherwise 应用宝.
 		if s.Wechat != nil && s.Wechat.Available() {
 			source = "wechat"
 		} else {
@@ -733,9 +736,11 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 	switch source {
 	case "wechat":
 		if s.Wechat == nil || !s.Wechat.Available() {
+			// The source does not exist without the sidecar; refuse rather than
+			// silently substituting another backend.
 			return map[string]any{"keyword": keyword, "source": "wechat",
 				"grade": "unavailable",
-				"error": "微信搜索不可用：未找到 wx-search.exe 或账号数据"},
+				"error": "微信搜索不可用：本机未安装 wx-search.exe，该来源不存在"},
 				nil
 		}
 		out, err := s.Wechat.Search(ctx, keyword, limit)
@@ -760,6 +765,7 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 		if err != nil {
 			return map[string]any{"keyword": keyword, "source": "yyb", "grade": "blocked", "error": err.Error()}, nil
 		}
+		out["source"] = "yyb"
 		return out, nil
 	default: // offline
 		items, err := s.Local.Search(ctx, keyword, limit)

@@ -651,9 +651,14 @@ func (b *Backend) Search(keyword, source string) (any, error) {
 		source = "offline"
 	case "online":
 		source = "yyb"
-	case "wechat", "yyb", "offline", "auto":
+	case "wechat", "yyb", "offline":
 	default:
-		source = "auto"
+		// No source given: prefer wechat when the sidecar exists.
+		if b.svc.WechatSearchAvailable() {
+			source = "wechat"
+		} else {
+			source = "yyb"
+		}
 	}
 	b.logf("搜索：%s（%s）", keyword, source)
 	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{"keyword": keyword, "source": source, "limit": 30})

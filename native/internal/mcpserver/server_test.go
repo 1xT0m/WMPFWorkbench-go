@@ -50,6 +50,24 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 		schemas[tool.Name] = tool.InputSchema
 	}
 	for _, tool := range list.Tools {
+		if tool.Name == "search_mini_programs" {
+			// The source enum is capability-driven: without wx-search.exe the
+			// wechat option must not appear anywhere in the live schema.
+			blob, _ := json.Marshal(tool.InputSchema)
+			var live map[string]any
+			if err := json.Unmarshal(blob, &live); err != nil {
+				t.Fatalf("search schema: %v", err)
+			}
+			props, _ := live["properties"].(map[string]any)
+			src, _ := props["source"].(map[string]any)
+			enum, _ := src["enum"].([]any)
+			for _, v := range enum {
+				if v == "wechat" {
+					t.Fatalf("wechat source must be hidden when the sidecar is absent")
+				}
+			}
+			continue
+		}
 		got, _ := json.Marshal(tool.InputSchema)
 		var a, b any
 		json.Unmarshal(got, &a)

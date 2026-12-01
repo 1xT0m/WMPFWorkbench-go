@@ -613,7 +613,14 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// diagnosticZipMu serialises writes to the same archive path. Two exports
+// running at once would otherwise race on the final rename, which Windows
+// rejects while the other handle is open.
+var diagnosticZipMu sync.Mutex
+
 func writeDiagnosticZip(dest string, entries []diagnosticEntry) error {
+	diagnosticZipMu.Lock()
+	defer diagnosticZipMu.Unlock()
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -647,8 +654,17 @@ func writeDiagnosticZip(dest string, entries []diagnosticEntry) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dest); err != nil {
-		return err
+	// A previous export may still hold the target briefly; retry instead of
+	// failing the whole operation.
+	var renameErr error
+	for attempt := 0; attempt < 20; attempt++ {
+		if renameErr = os.Rename(tmpPath, dest); renameErr == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if renameErr != nil {
+		return renameErr
 	}
 	committed = true
 	return nil
