@@ -565,7 +565,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；ws：按 request_id 或 url 查 WebSocket 帧（direction/opcode/size，include_payload 取内容，binary 给 hex）；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。",
+    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；ws：按 request_id 或 url 查 WebSocket 帧（direction/opcode/size，include_payload 取内容，binary 给 hex）；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。\n\n【存储与清理】抓包数据默认保留 7 天，且最多保留最近 50000 条，每小时自动检查一次并删除超限/超期数据（含外置 body 文件）。需要主动瘦身时：network {action:\"delete\", request_id:\"...\"} 删单条；network {action:\"clear\", appid:\"wx...\"} 清某个小程序；network {action:\"clear\", all:true} 清空全部抓包。搜索关键词缓存独立存放（24 小时清理），不会被 clear 影响。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -772,6 +772,11 @@
           "type": "boolean",
           "title": "含帧内容",
           "description": "ws 用：是否返回帧内容（text 给文本，binary 给 hex）"
+        },
+        "all": {
+          "type": "boolean",
+          "title": "清空全部",
+          "description": "clear 用：true 时清空全部抓包与 WebSocket 帧（搜索结果缓存保留）。需显式传，避免误删"
         }
       },
       "required": [

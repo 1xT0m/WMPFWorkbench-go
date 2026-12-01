@@ -111,16 +111,27 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 	case "ws":
 		return n.ws(ctx, svc, store, args)
 	case "clear":
+		// Explicit all=true wipes every captured request and WebSocket frame.
+		// Search results are a cache and survive, so they stay reusable.
+		if all, _ := args["all"].(bool); all {
+			deleted, err := store.ClearAll(ctx)
+			if err != nil {
+				return map[string]any{"ok": false, "error": err.Error()}, nil
+			}
+			return map[string]any{"ok": true, "deleted": deleted, "scope": "all",
+				"note": "已清空全部抓包与 WebSocket 帧；搜索结果缓存保留"}, nil
+		}
 		appid := sessionOr(args, n.appid)
 		session := str(args, "session_id")
 		if appid == "" && session == "" {
-			return map[string]any{"ok": false, "error": "clear 需要 appid 或 session_id，避免误删全部；要清空请显式传 appid"}, nil
+			return map[string]any{"ok": false,
+				"error": "clear 需要 appid 或 session_id；要清空全部请显式传 all=true"}, nil
 		}
-		n, err := store.Clear(ctx, appid, session)
+		deleted, err := store.Clear(ctx, appid, session)
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
-		return map[string]any{"ok": true, "deleted": n, "appid": appid, "session_id": session}, nil
+		return map[string]any{"ok": true, "deleted": deleted, "appid": appid, "session_id": session}, nil
 	case "delete":
 		id := strings.TrimSpace(str(args, "request_id"))
 		if id == "" {

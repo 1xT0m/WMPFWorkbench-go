@@ -1107,6 +1107,40 @@ func (s *Store) CleanupSearchCache(ctx context.Context, olderThan time.Time) err
 	return err
 }
 
+// TrimToLimit keeps only the newest maxRows requests and returns how many were
+// dropped. Body files of dropped rows are reclaimed too.
+func (s *Store) TrimToLimit(ctx context.Context, maxRows int) (int64, error) {
+	if maxRows <= 0 {
+		return 0, nil
+	}
+	res, err := s.write.ExecContext(ctx,
+		`DELETE FROM requests WHERE rowid NOT IN (
+		   SELECT rowid FROM requests ORDER BY started_ms DESC LIMIT ?)`, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected > 0 {
+		s.removeOrphanBodies(ctx)
+	}
+	return affected, nil
+}
+
+// ClearAll wipes every captured request and WebSocket frame. Search results are
+// kept: they are a cache, not capture data.
+func (s *Store) ClearAll(ctx context.Context) (int64, error) {
+	res, err := s.write.ExecContext(ctx, "DELETE FROM requests")
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	if _, err := s.write.ExecContext(ctx, "DELETE FROM ws_frames"); err != nil {
+		return affected, err
+	}
+	s.removeOrphanBodies(ctx)
+	return affected, nil
+}
+
 // Delete removes one request by id.
 func (s *Store) Delete(ctx context.Context, id string) error {
 	_, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE request_id = ?", id)

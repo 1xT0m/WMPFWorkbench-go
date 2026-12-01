@@ -434,6 +434,7 @@ type Service struct {
 	fetch       *FetchTool
 	network     *NetworkTool
 	netDB       *netdb.Store
+	maintStop   chan struct{}
 }
 
 func New(p app.Paths) *Service {
@@ -484,14 +485,31 @@ func New(p app.Paths) *Service {
 	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
 	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
 		svc.netDB = store
-		// Keep seven days of history; cleanup runs in the background.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
-			_ = store.CleanupWSFrames(ctx, time.Now().Add(-7*24*time.Hour))
-			_ = store.CleanupSearchCache(ctx, time.Now().Add(-24*time.Hour))
-		}()
+		svc.maintStop = make(chan struct{})
+		// Capture data is bounded two ways: drop anything older than seven days
+		// and keep at most netMaxRequests rows. Re-checked every hour so a long
+		// running GUI cannot grow the database without limit.
+		go func(stop <-chan struct{}) {
+			prune := func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
+				_ = store.CleanupWSFrames(ctx, time.Now().Add(-7*24*time.Hour))
+				_ = store.CleanupSearchCache(ctx, time.Now().Add(-24*time.Hour))
+				_, _ = store.TrimToLimit(ctx, netMaxRequests)
+			}
+			prune()
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					prune()
+				case <-stop:
+					return
+				}
+			}
+		}(svc.maintStop)
 	}
 	svc.Listing = launchClient.ClassifyApp
 	svc.Dynamic = dynamic.New(filepath.Join(p.Data, "desktop", "dynamic"), func() dynamic.CDP {
@@ -516,6 +534,10 @@ func New(p app.Paths) *Service {
 	return svc
 }
 func (s *Service) Close() {
+	if s.maintStop != nil {
+		close(s.maintStop)
+		s.maintStop = nil
+	}
 	if s.fetch != nil {
 		s.fetch.Stop()
 	}
@@ -710,6 +732,10 @@ func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Ses
 }
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
+
+// netMaxRequests caps captured requests so the database cannot grow without
+// bound during long sessions; the oldest rows are dropped first.
+const netMaxRequests = 50000
 
 // searchCacheTTL bounds how long a keyword result is served from the local
 // SQLite cache. WeChat's own response carries cache_seconds=600, so ten minutes
