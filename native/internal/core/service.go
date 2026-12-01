@@ -759,6 +759,22 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 		out["grade"] = "confirmed"
 		out["source"] = "wechat"
 		out["note"] = "微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致；服务端有风控，避免高频调用"
+		// WeChat cards carry no kind; mark them so the UI does not filter them
+		// out as non-mini-program entries.
+		if items, ok := out["items"].([]any); ok {
+			for _, raw := range items {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if _, exists := item["kind"]; !exists {
+					item["kind"] = "mini_program"
+				}
+				if _, exists := item["match_note"]; !exists {
+					item["match_note"] = "微信搜索结果"
+				}
+			}
+		}
 		return out, nil
 	case "yyb", "online":
 		out, err := s.Online.Search(ctx, keyword, limit)

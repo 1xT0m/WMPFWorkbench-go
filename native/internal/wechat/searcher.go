@@ -116,6 +116,7 @@ func (s *Searcher) Search(ctx context.Context, keyword string, limit int, appid 
 	}
 	cmd := exec.CommandContext(runCtx, s.Exe, args...)
 	cmd.Env = append(os.Environ(), "WXAPKG_REMOTE_HOME="+s.Store)
+	hideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

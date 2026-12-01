@@ -727,7 +727,13 @@ function renderResults(payload) {
   const raw = payload.items || payload.list || [];
   // Official search cards may include software entries; only miniprograms and
   // minigames are launchable here (game_type 3 = mini program, 2 = mini game).
-  const items = (Array.isArray(raw) ? raw : []).filter(item => item.kind === 'mini_program' || item.kind === 'mini_game' || item.game_type === 2 || item.game_type === 3);
+  const items = (Array.isArray(raw) ? raw : []).filter(item => {
+    if (item.kind === 'mini_program' || item.kind === 'mini_game') return true;
+    if (item.game_type === 2 || item.game_type === 3) return true;
+    // 微信搜索结果不带 kind/game_type，只要有 appid 就按小程序展示
+    if ((item.appid || item.id) && item.game_type === undefined) return true;
+    return false;
+  });
   if (!items.length) {
     body.innerHTML = '<tr><td colspan="6" class="muted">没有小程序/小游戏结果（软件类结果已过滤，显示 0 条）</td></tr>';
     return 0;
