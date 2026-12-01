@@ -10,10 +10,12 @@
           "description": "搜索关键词"
         },
         "limit": {
-          "default": 30,
-          "title": "数量",
           "type": "integer",
-          "description": "返回数量上限"
+          "title": "数量",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 100,
+          "description": "返回条数（1–100）。微信来源服务端固定最多 50 条，传更大值按 50 返回；离线索引最多 100。"
         },
         "source": {
           "type": "string",

@@ -9,6 +9,15 @@
 .sourceSelect{min-width:96px;padding:6px 28px 6px 10px;text-align:left;}
 .sourceSelect option{padding:4px 8px;}
 
+/* 搜索条数与结果区：固定高度 + 分页，避免长列表把页面撑开 */
+.limitInput{width:76px;flex:0 0 auto;text-align:center;padding:6px 8px;}
+.resultScroll{max-height:340px;overflow-y:auto;border:1px solid var(--line,#2a2f3a);border-radius:8px;}
+.resultScroll table{margin:0;}
+.resultScroll thead th{position:sticky;top:0;background:var(--panel,#151922);z-index:1;}
+.pager{display:flex;gap:10px;align-items:center;margin-top:8px;}
+.pager button{padding:4px 12px;}
+.pager .muted{margin-left:2px;}
+
 :root{
   --bg:#ffffff; --surface-1:#f5f6f8; --surface-2:#ffffff; --surface-3:#eef1f6;
   --border:#e3e6ec; --divider:#eef1f5;
@@ -274,10 +283,19 @@ progress::-webkit-progress-value{background:var(--accent)}
         <div class="row" style="margin-bottom:8px">
           <input class="grow" id="keyword" placeholder="输入名称，例如：美团、京东…">
           <select id="searchSource" class="sourceSelect"></select>
+          <input class="limitInput" id="searchLimit" type="number" min="1" max="100" value="30"
+                 title="返回条数（1–100；微信接口固定最多 50 条）">
           <button class="primary" id="searchBtn">搜索</button>
         </div>
-        <table><thead><tr><th>AppID</th><th>名称</th><th style="width:64px">类型</th><th style="width:130px">匹配方式</th><th>版本 / 大小</th><th style="width:70px">操作</th></tr></thead>
-          <tbody id="resultBody"><tr><td colspan="6" class="muted">输入关键词开始搜索</td></tr></tbody></table>
+        <div class="resultScroll">
+          <table><thead><tr><th>AppID</th><th>名称</th><th style="width:64px">类型</th><th style="width:130px">匹配方式</th><th>版本 / 大小</th><th style="width:70px">操作</th></tr></thead>
+            <tbody id="resultBody"><tr><td colspan="6" class="muted">输入关键词开始搜索</td></tr></tbody></table>
+        </div>
+        <div class="pager" id="searchPager" style="display:none">
+          <button id="pagePrev">上一页</button>
+          <span class="muted" id="pageInfo"></span>
+          <button id="pageNext">下一页</button>
+        </div>
         <div class="card" style="margin-top:12px">
           <h2 class="cardTitle">打开并调试</h2>
           <div class="row">
@@ -718,28 +736,45 @@ async function refreshDumpStatus() {
   try { renderDumpStatus(await api.DumpStatus()); } catch (e) { $('exportDirCurrent').textContent = '读取失败：' + e; }
 }
 
+const SEARCH_PAGE_SIZE = 10;
 function renderResults(payload) {
   const body = $('resultBody');
   if (payload.error || payload.grade === 'blocked') {
+    state.searchItems = [];
+    state.searchPage = 0;
+    updatePager();
     body.innerHTML = '<tr><td colspan="6" class="muted">' + esc(payload.error || '搜索被阻止：请先在“扫码与账号”登录并选择账号') + '</td></tr>';
     return 0;
   }
   const raw = payload.items || payload.list || [];
-  // Official search cards may include software entries; only miniprograms and
-  // minigames are launchable here (game_type 3 = mini program, 2 = mini game).
+  // 微信搜索结果不带 kind/game_type，只要有 appid 就按小程序展示
   const items = (Array.isArray(raw) ? raw : []).filter(item => {
     if (item.kind === 'mini_program' || item.kind === 'mini_game') return true;
     if (item.game_type === 2 || item.game_type === 3) return true;
-    // 微信搜索结果不带 kind/game_type，只要有 appid 就按小程序展示
     if ((item.appid || item.id) && item.game_type === undefined) return true;
     return false;
   });
+  state.searchItems = items;
+  state.searchPage = 0;
   if (!items.length) {
+    updatePager();
     body.innerHTML = '<tr><td colspan="6" class="muted">没有小程序/小游戏结果（软件类结果已过滤，显示 0 条）</td></tr>';
     return 0;
   }
+  renderSearchPage();
+  return items.length;
+}
+
+function renderSearchPage() {
+  const body = $('resultBody');
+  const items = state.searchItems || [];
+  const pages = Math.max(1, Math.ceil(items.length / SEARCH_PAGE_SIZE));
+  if (state.searchPage >= pages) state.searchPage = pages - 1;
+  if (state.searchPage < 0) state.searchPage = 0;
+  const from = state.searchPage * SEARCH_PAGE_SIZE;
+  const slice = items.slice(from, from + SEARCH_PAGE_SIZE);
   body.innerHTML = '';
-  items.forEach(item => {
+  slice.forEach(item => {
     const appid = item.appid || item.id || '';
     const kind = item.kind === 'mini_game' || item.game_type === 2 ? '小游戏' : '小程序';
     const match = item.match_note || (item.name_contains_keyword ? '名称包含关键词' : '服务端推荐/其他匹配');
@@ -752,7 +787,19 @@ function renderResults(payload) {
     tr.querySelector('button').addEventListener('click', () => { $('appidInput').value = appid; nav('search'); });
     body.appendChild(tr);
   });
-  return items.length;
+  updatePager();
+}
+
+function updatePager() {
+  const pager = $('searchPager');
+  const items = state.searchItems || [];
+  const pages = Math.max(1, Math.ceil(items.length / SEARCH_PAGE_SIZE));
+  $('pageInfo').textContent = items.length
+    ? `第 ${state.searchPage + 1} / ${pages} 页 · 共 ${items.length} 条`
+    : '';
+  pager.style.display = items.length > SEARCH_PAGE_SIZE ? 'flex' : 'none';
+  $('pagePrev').disabled = state.searchPage <= 0;
+  $('pageNext').disabled = state.searchPage >= pages - 1;
 }
 
 async function refreshLogs() {
@@ -1211,9 +1258,10 @@ $('searchBtn').addEventListener('click', async () => {
   try {
     // 没有事件通道时退回同步调用，避免永远等不到结果。
     const canAsync = !!(window.runtime && typeof window.runtime.EventsOn === 'function');
+    const limit = Math.max(1, Math.min(100, parseInt($('searchLimit').value, 10) || 30));
     const first = canAsync
-      ? await api.Search(keyword, $('searchSource').value)
-      : await api.SearchBlocking(keyword, $('searchSource').value);
+      ? await api.Search(keyword, $('searchSource').value, limit)
+      : await api.SearchBlocking(keyword, $('searchSource').value, limit);
     let payload = first;
     if (canAsync && first && first.pending) {
       const msg = await awaitSearchResult(first.task_id, 90000);
@@ -1222,7 +1270,7 @@ $('searchBtn').addEventListener('click', async () => {
     const count = renderResults(payload || {});
     status(payload && payload.error
       ? '搜索未完成：' + payload.error
-      : '搜索完成：显示 ' + count + ' 条（已过滤软件类结果）',
+      : '搜索完成：共 ' + count + ' 条（每页 ' + SEARCH_PAGE_SIZE + ' 条，已过滤软件类结果）',
       payload && payload.error ? 'bad' : 'ok');
   } catch (error) {
     $('resultBody').innerHTML = '<tr><td colspan="6" class="muted">搜索失败：' + esc(String(error)) + '</td></tr>';
@@ -1230,6 +1278,15 @@ $('searchBtn').addEventListener('click', async () => {
     logAppend('搜索失败：' + error);
   }
   btn.disabled = false;
+});
+$('pagePrev').addEventListener('click', () => {
+  state.searchPage = Math.max(0, (state.searchPage || 0) - 1);
+  renderSearchPage();
+});
+$('pageNext').addEventListener('click', () => {
+  const pages = Math.max(1, Math.ceil((state.searchItems || []).length / SEARCH_PAGE_SIZE));
+  state.searchPage = Math.min(pages - 1, (state.searchPage || 0) + 1);
+  renderSearchPage();
 });
 $('keyword').addEventListener('keydown', event => { if (event.key === 'Enter') $('searchBtn').click(); });
 $('launchBtn').addEventListener('click', async () => {

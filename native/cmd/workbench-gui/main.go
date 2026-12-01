@@ -662,21 +662,24 @@ func (b *Backend) normalizeSearchSource(source string) string {
 // Search starts a search in the background and returns at once. The result
 // arrives through the "search:result" event, so a slow sidecar (up to 30 s
 // including session renewal) never blocks the UI thread.
-func (b *Backend) Search(keyword, source string) (any, error) {
+func (b *Backend) Search(keyword, source string, limit int) (any, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return map[string]any{"items": []any{}, "hits": 0}, nil
 	}
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
 	source = b.normalizeSearchSource(source)
 	if b.ctx == nil || b.svc == nil {
-		return b.SearchBlocking(keyword, source)
+		return b.SearchBlocking(keyword, source, limit)
 	}
 	taskID := fmt.Sprintf("search-%d", time.Now().UnixNano())
 	b.logf("搜索：%s（%s）", keyword, source)
 	go func() {
 		result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
-			"keyword": keyword, "source": source, "limit": 30})
-		payload := map[string]any{"task_id": taskID, "source": source, "keyword": keyword}
+			"keyword": keyword, "source": source, "limit": limit})
+		payload := map[string]any{"task_id": taskID, "source": source, "keyword": keyword, "limit": limit}
 		if result != nil {
 			payload["result"] = result
 		}
@@ -693,14 +696,17 @@ func (b *Backend) Search(keyword, source string) (any, error) {
 
 // SearchBlocking is the synchronous form, kept for callers without an event
 // bridge (tests, headless use).
-func (b *Backend) SearchBlocking(keyword, source string) (any, error) {
+func (b *Backend) SearchBlocking(keyword, source string, limit int) (any, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return map[string]any{"items": []any{}, "hits": 0}, nil
 	}
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
 	source = b.normalizeSearchSource(source)
 	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
-		"keyword": keyword, "source": source, "limit": 30})
+		"keyword": keyword, "source": source, "limit": limit})
 	if err != nil {
 		b.logErr("搜索小程序", err, "关键词="+keyword)
 		return nil, err
