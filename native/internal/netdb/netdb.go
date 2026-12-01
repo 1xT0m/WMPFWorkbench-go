@@ -114,6 +114,17 @@ CREATE TABLE IF NOT EXISTS ws_frames (
 );
 CREATE INDEX IF NOT EXISTS idx_ws_req ON ws_frames(request_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_ws_url ON ws_frames(url, ts_ms);
+CREATE TABLE IF NOT EXISTS search_cache (
+  cache_key  TEXT PRIMARY KEY,
+  source     TEXT,
+  keyword    TEXT,
+  items      BLOB,
+  item_count INTEGER,
+  extra      TEXT,
+  created_ms INTEGER,
+  hits       INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_search_cache_created ON search_cache(created_ms);
 `
 
 // Store owns two pools over the same file: one for writes, several for reads.
@@ -1040,6 +1051,59 @@ func (s *Store) ListWSFrames(ctx context.Context, requestID, url string, limit i
 // CleanupWSFrames trims frames older than the cutoff.
 func (s *Store) CleanupWSFrames(ctx context.Context, olderThan time.Time) error {
 	_, err := s.write.ExecContext(ctx, "DELETE FROM ws_frames WHERE ts_ms < ?", olderThan.UnixMilli())
+	return err
+}
+
+// SearchCacheEntry is one cached keyword result for an online search source.
+type SearchCacheEntry struct {
+	Key       string
+	Source    string
+	Keyword   string
+	Items     []byte // JSON array
+	ItemCount int
+	Extra     []byte // JSON object (note, cache_seconds)
+	CreatedMS int64
+	Hits      int64
+}
+
+// GetSearchCache returns a cached search younger than maxAge, bumping its hit
+// counter. A missing or expired entry returns (nil, nil).
+func (s *Store) GetSearchCache(ctx context.Context, key string, maxAge time.Duration) (*SearchCacheEntry, error) {
+	cutoff := time.Now().Add(-maxAge).UnixMilli()
+	entry := &SearchCacheEntry{}
+	err := s.read.QueryRowContext(ctx,
+		`SELECT cache_key, source, keyword, items, item_count, extra, created_ms, hits
+		 FROM search_cache WHERE cache_key = ? AND created_ms >= ?`, key, cutoff,
+	).Scan(&entry.Key, &entry.Source, &entry.Keyword, &entry.Items,
+		&entry.ItemCount, &entry.Extra, &entry.CreatedMS, &entry.Hits)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	_, _ = s.write.ExecContext(ctx,
+		"UPDATE search_cache SET hits = hits + 1 WHERE cache_key = ?", key)
+	return entry, nil
+}
+
+// PutSearchCache stores or replaces a cached search result.
+func (s *Store) PutSearchCache(ctx context.Context, entry SearchCacheEntry) error {
+	_, err := s.write.ExecContext(ctx,
+		`INSERT INTO search_cache(cache_key, source, keyword, items, item_count, extra, created_ms, hits)
+		 VALUES(?,?,?,?,?,?,?,0)
+		 ON CONFLICT(cache_key) DO UPDATE SET
+		   source=excluded.source, keyword=excluded.keyword, items=excluded.items,
+		   item_count=excluded.item_count, extra=excluded.extra, created_ms=excluded.created_ms`,
+		entry.Key, entry.Source, entry.Keyword, entry.Items,
+		entry.ItemCount, entry.Extra, entry.CreatedMS)
+	return err
+}
+
+// CleanupSearchCache drops entries older than the cutoff.
+func (s *Store) CleanupSearchCache(ctx context.Context, olderThan time.Time) error {
+	_, err := s.write.ExecContext(ctx, "DELETE FROM search_cache WHERE created_ms < ?",
+		olderThan.UnixMilli())
 	return err
 }
 

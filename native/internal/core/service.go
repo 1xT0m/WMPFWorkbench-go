@@ -411,10 +411,6 @@ type Service struct {
 	// BridgeAppID is the listed appid used as an invisible jump launcher.
 	BridgeAppID string
 	twoHop      map[string]twoHopSession
-	// searchCache deduplicates identical online searches within a short window
-	// so a looping caller cannot hammer the account's upstream service.
-	searchMu    sync.Mutex
-	searchCache map[string]searchCacheEntry
 	mu          sync.Mutex
 	// lastQRIdentity caches the identity returned by the confirmed QR poll;
 	// the final confirm step must not re-poll (the session is consumed).
@@ -494,6 +490,7 @@ func New(p app.Paths) *Service {
 			defer cancel()
 			_ = store.Cleanup(ctx, time.Now().Add(-7*24*time.Hour))
 			_ = store.CleanupWSFrames(ctx, time.Now().Add(-7*24*time.Hour))
+			_ = store.CleanupSearchCache(ctx, time.Now().Add(-24*time.Hour))
 		}()
 	}
 	svc.Listing = launchClient.ClassifyApp
@@ -714,55 +711,76 @@ func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Ses
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
 
-// searchReuseWindow bounds how long an identical online search is served from
-// memory. Short enough to stay useful, long enough to absorb retry loops.
-const searchReuseWindow = 10 * time.Second
+// searchCacheTTL bounds how long a keyword result is served from the local
+// SQLite cache. WeChat's own response carries cache_seconds=600, so ten minutes
+// matches what the service itself considers fresh.
+const searchCacheTTL = 10 * time.Minute
 
-type searchCacheEntry struct {
-	at     time.Time
-	result map[string]any
-}
-
-func (s *Service) cachedSearch(key string) (map[string]any, bool) {
-	s.searchMu.Lock()
-	defer s.searchMu.Unlock()
-	entry, ok := s.searchCache[key]
-	if !ok {
+// lookupSearchCache serves a keyword from the local cache when the cached
+// result has at least as many items as the caller asked for. Asking for more
+// than what is cached re-queries the service instead of returning a short list.
+func (s *Service) lookupSearchCache(ctx context.Context, source, keyword string, limit int) (map[string]any, bool) {
+	store := s.networkStore()
+	if store == nil {
 		return nil, false
 	}
-	if time.Since(entry.at) > searchReuseWindow {
-		delete(s.searchCache, key)
+	entry, err := store.GetSearchCache(ctx, source+"|"+keyword, searchCacheTTL)
+	if err != nil || entry == nil {
 		return nil, false
 	}
-	out := make(map[string]any, len(entry.result)+2)
-	for k, v := range entry.result {
-		out[k] = v
+	if entry.ItemCount < limit {
+		return nil, false
 	}
-	out["cached"] = true
-	out["note_cached"] = "10 秒内相同查询复用上次结果，未重复请求服务端"
+	var items []any
+	if json.Unmarshal(entry.Items, &items) != nil || len(items) < limit {
+		return nil, false
+	}
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	out := map[string]any{
+		"keyword": keyword, "source": source, "grade": "confirmed",
+		"items": items, "count": len(items), "cached": true,
+		"cached_age_seconds": int(time.Since(time.UnixMilli(entry.CreatedMS)).Seconds()),
+		"note_cached":        "本地缓存命中，未重复请求服务端；超过缓存时间后会自动重新获取",
+	}
+	if len(entry.Extra) > 0 {
+		var extra map[string]any
+		if json.Unmarshal(entry.Extra, &extra) == nil {
+			for k, v := range extra {
+				if _, exists := out[k]; !exists && v != nil {
+					out[k] = v
+				}
+			}
+		}
+	}
 	return out, true
 }
 
-func (s *Service) rememberSearch(key string, result map[string]any) {
-	if result == nil {
+// saveSearchCache persists an online search result so identical keywords reuse it.
+func (s *Service) saveSearchCache(ctx context.Context, source, keyword string, payload map[string]any) {
+	store := s.networkStore()
+	if store == nil || payload == nil {
 		return
 	}
-	s.searchMu.Lock()
-	defer s.searchMu.Unlock()
-	if s.searchCache == nil || len(s.searchCache) > 64 {
-		s.searchCache = map[string]searchCacheEntry{}
+	list, ok := payload["items"].([]any)
+	if !ok || len(list) == 0 {
+		return
 	}
-	s.searchCache[key] = searchCacheEntry{at: time.Now(), result: result}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	extra, _ := json.Marshal(map[string]any{
+		"note":          payload["note"],
+		"cache_seconds": payload["cache_seconds"],
+	})
+	_ = store.PutSearchCache(ctx, netdb.SearchCacheEntry{
+		Key: source + "|" + keyword, Source: source, Keyword: keyword,
+		Items: raw, ItemCount: len(list), Extra: extra, CreatedMS: time.Now().UnixMilli(),
+	})
 }
 
-// searchMiniPrograms dispatches to one of three backends:
-//
-//	wechat  — WeChat's own pcmsgchannel service via the local wx-search sidecar
-//	yyb     — 应用宝 online search (needs a pcyyb session)
-//	offline — the local package index
-//
-// wechat is never used implicitly: without the sidecar the call fails loudly
-// instead of silently falling back, so callers always know which service ran.
 func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (any, error) {
 	keyword := str(args, "keyword")
 	limit := integer(args, "limit")
@@ -778,12 +796,11 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 			source = "yyb"
 		}
 	}
-	// Online sources hit the account's upstream service; identical queries inside
-	// the reuse window are answered from memory instead of re-requesting.
-	cacheKey := ""
-	if source == "wechat" || source == "yyb" || source == "online" {
-		cacheKey = source + "|" + keyword + "|" + fmt.Sprint(limit)
-		if hit, ok := s.cachedSearch(cacheKey); ok {
+	// Online sources hit the account's upstream service; a cached result with
+	// enough items is reused instead of re-requesting.
+	online := source == "wechat" || source == "yyb" || source == "online"
+	if online {
+		if hit, ok := s.lookupSearchCache(ctx, source, keyword, limit); ok {
 			return hit, nil
 		}
 	}
@@ -829,7 +846,7 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 				}
 			}
 		}
-		s.rememberSearch(cacheKey, out)
+		s.saveSearchCache(ctx, source, keyword, out)
 		return out, nil
 	case "yyb", "online":
 		out, err := s.Online.Search(ctx, keyword, limit)
@@ -837,7 +854,7 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 			return map[string]any{"keyword": keyword, "source": "yyb", "grade": "blocked", "error": err.Error()}, nil
 		}
 		out["source"] = "yyb"
-		s.rememberSearch(cacheKey, out)
+		s.saveSearchCache(ctx, source, keyword, out)
 		return out, nil
 	default: // offline
 		items, err := s.Local.Search(ctx, keyword, limit)

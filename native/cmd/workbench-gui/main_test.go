@@ -65,7 +65,7 @@ func TestToolsTogglePersists(t *testing.T) {
 
 func TestSearchEmptyKeywordDoesNotHitNetwork(t *testing.T) {
 	b := fixtureBackend(t)
-	out, err := b.Search("  ", "online")
+	out, err := b.Search("  ", "online", 30)
 	if err != nil {
 		t.Fatal(err)
 	}
