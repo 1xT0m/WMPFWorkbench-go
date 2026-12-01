@@ -642,26 +642,65 @@ func (b *Backend) QRConfirm(session string) (any, error) {
 	return value, nil
 }
 
-func (b *Backend) Search(keyword, source string) (any, error) {
-	if strings.TrimSpace(keyword) == "" {
-		return map[string]any{"items": []any{}, "hits": 0}, nil
-	}
+// normalizeSearchSource maps UI/legacy values onto the canonical source names.
+func (b *Backend) normalizeSearchSource(source string) string {
 	switch source {
 	case "local":
-		source = "offline"
+		return "offline"
 	case "online":
-		source = "yyb"
+		return "yyb"
 	case "wechat", "yyb", "offline":
-	default:
-		// No source given: prefer wechat when the sidecar exists.
-		if b.svc.WechatSearchAvailable() {
-			source = "wechat"
-		} else {
-			source = "yyb"
-		}
+		return source
 	}
+	// No explicit source: prefer wechat when the sidecar exists.
+	if b.svc != nil && b.svc.WechatSearchAvailable() {
+		return "wechat"
+	}
+	return "yyb"
+}
+
+// Search starts a search in the background and returns at once. The result
+// arrives through the "search:result" event, so a slow sidecar (up to 30 s
+// including session renewal) never blocks the UI thread.
+func (b *Backend) Search(keyword, source string) (any, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return map[string]any{"items": []any{}, "hits": 0}, nil
+	}
+	source = b.normalizeSearchSource(source)
+	if b.ctx == nil || b.svc == nil {
+		return b.SearchBlocking(keyword, source)
+	}
+	taskID := fmt.Sprintf("search-%d", time.Now().UnixNano())
 	b.logf("搜索：%s（%s）", keyword, source)
-	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{"keyword": keyword, "source": source, "limit": 30})
+	go func() {
+		result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
+			"keyword": keyword, "source": source, "limit": 30})
+		payload := map[string]any{"task_id": taskID, "source": source, "keyword": keyword}
+		if result != nil {
+			payload["result"] = result
+		}
+		if err != nil {
+			payload["error"] = err.Error()
+			b.logErr("搜索小程序", err, "关键词="+keyword)
+		} else {
+			b.logf("搜索完成：%s（%s）", keyword, source)
+		}
+		runtime.EventsEmit(b.ctx, "search:result", payload)
+	}()
+	return map[string]any{"pending": true, "task_id": taskID, "source": source}, nil
+}
+
+// SearchBlocking is the synchronous form, kept for callers without an event
+// bridge (tests, headless use).
+func (b *Backend) SearchBlocking(keyword, source string) (any, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return map[string]any{"items": []any{}, "hits": 0}, nil
+	}
+	source = b.normalizeSearchSource(source)
+	result, err := b.svc.Call(b.ctx, "search_mini_programs", map[string]any{
+		"keyword": keyword, "source": source, "limit": 30})
 	if err != nil {
 		b.logErr("搜索小程序", err, "关键词="+keyword)
 		return nil, err

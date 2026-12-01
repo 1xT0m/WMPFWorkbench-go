@@ -1175,6 +1175,28 @@ function visibleToolNames() {
   return state.tools.filter(t => (state.toolGroup === '全部分组' || t.group === state.toolGroup) &&
     (!keyword || t.name.toLowerCase().includes(keyword) || String(t.description).toLowerCase().includes(keyword))).map(t => t.name);
 }
+// 搜索是异步的：后端立刻返回 task_id，结果通过 search:result 事件送回，
+// 这样微信搜索（可能要换票，最长 30s）不会卡住界面。
+const searchWaiters = new Map();
+function awaitSearchResult(taskId, timeoutMs) {
+  return new Promise(resolve => {
+    if (!taskId) { resolve({ error: '搜索任务创建失败' }); return; }
+    searchWaiters.set(taskId, resolve);
+    setTimeout(() => {
+      if (searchWaiters.has(taskId)) {
+        searchWaiters.delete(taskId);
+        resolve({ error: '等待搜索结果超时' });
+      }
+    }, timeoutMs);
+  });
+}
+if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+  window.runtime.EventsOn('search:result', msg => {
+    if (!msg) return;
+    const done = searchWaiters.get(msg.task_id);
+    if (done) { searchWaiters.delete(msg.task_id); done(msg); }
+  });
+}
 $('searchBtn').addEventListener('click', async () => {
   const keyword = $('keyword').value.trim();
   if (!keyword) { status('请输入关键词'); return; }
@@ -1183,18 +1205,31 @@ $('searchBtn').addEventListener('click', async () => {
     nav('accounts');
     return;
   }
-  $('searchBtn').disabled = true;
+  const btn = $('searchBtn');
+  btn.disabled = true;
   status('正在搜索“' + keyword + '”…', 'busy');
   try {
-    const payload = await api.Search(keyword, $('searchSource').value);
-    const count = renderResults(payload);
-    status(payload.error ? '搜索未完成：' + payload.error : '搜索完成：显示 ' + count + ' 条（已过滤软件类结果）', payload.error ? 'bad' : 'ok');
+    // 没有事件通道时退回同步调用，避免永远等不到结果。
+    const canAsync = !!(window.runtime && typeof window.runtime.EventsOn === 'function');
+    const first = canAsync
+      ? await api.Search(keyword, $('searchSource').value)
+      : await api.SearchBlocking(keyword, $('searchSource').value);
+    let payload = first;
+    if (canAsync && first && first.pending) {
+      const msg = await awaitSearchResult(first.task_id, 90000);
+      payload = msg.result || { error: msg.error || '搜索没有返回结果' };
+    }
+    const count = renderResults(payload || {});
+    status(payload && payload.error
+      ? '搜索未完成：' + payload.error
+      : '搜索完成：显示 ' + count + ' 条（已过滤软件类结果）',
+      payload && payload.error ? 'bad' : 'ok');
   } catch (error) {
-    $('resultBody').innerHTML = '<tr><td colspan="5" class="muted">搜索失败：' + esc(String(error)) + '</td></tr>';
+    $('resultBody').innerHTML = '<tr><td colspan="6" class="muted">搜索失败：' + esc(String(error)) + '</td></tr>';
     status('搜索失败：' + error, 'bad');
     logAppend('搜索失败：' + error);
   }
-  $('searchBtn').disabled = false;
+  btn.disabled = false;
 });
 $('keyword').addEventListener('keydown', event => { if (event.key === 'Enter') $('searchBtn').click(); });
 $('launchBtn').addEventListener('click', async () => {
