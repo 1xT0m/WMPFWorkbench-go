@@ -743,7 +743,7 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 				"error": "微信搜索不可用：本机未安装 wx-search.exe，该来源不存在"},
 				nil
 		}
-		out, err := s.Wechat.Search(ctx, keyword, limit)
+		out, err := s.Wechat.Search(ctx, keyword, limit, s.activeAppID())
 		if err != nil {
 			// Keep whatever partial payload the sidecar produced (code/stage).
 			merged := map[string]any{"keyword": keyword, "source": "wechat",
@@ -930,7 +930,8 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		hop := twoHopSession{RequestedAppID: target, LauncherAppID: target, ListingState: listing.State}
 		if twoHop {
 			if s.BridgeAppID == "" || !app.AppID.MatchString(s.BridgeAppID) {
-				return map[string]any{"ok": false, "grade": "blocked", "reason": "未配置可用的跳板小程序"}, nil
+				return map[string]any{"ok": false, "grade": "blocked",
+					"reason": "未配置可用的跳板小程序（bridge_appid）；请在设置里填入本机已安装小程序的 appid"}, nil
 			}
 			// Arm the native AppID hook before the bridge host is spawned so the
 			// Frida script can read the real target from the system temp dir.

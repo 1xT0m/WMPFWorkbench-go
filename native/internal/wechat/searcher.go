@@ -89,8 +89,10 @@ func (s *Searcher) Available() bool {
 	return err == nil
 }
 
-// Search runs the sidecar and returns its normalised JSON payload.
-func (s *Searcher) Search(ctx context.Context, keyword string, limit int) (map[string]any, error) {
+// Search runs the sidecar and returns its normalised JSON payload. appid is the
+// host appid used by the transfer envelope; pass the caller's active mini
+// program so a machine that never installed the built-in default still works.
+func (s *Searcher) Search(ctx context.Context, keyword string, limit int, appid string) (map[string]any, error) {
 	if !s.Available() {
 		return nil, errors.New("微信搜索不可用：缺少 wx-search.exe 或账号数据")
 	}
@@ -109,6 +111,9 @@ func (s *Searcher) Search(ctx context.Context, keyword string, limit int) (map[s
 
 	args := []string{"--store", s.Store, "--keyword", keyword,
 		"--limit", itoa(limit), "--json"}
+	if strings.TrimSpace(appid) != "" {
+		args = append(args, "--appid", strings.TrimSpace(appid))
+	}
 	cmd := exec.CommandContext(runCtx, s.Exe, args...)
 	cmd.Env = append(os.Environ(), "WXAPKG_REMOTE_HOME="+s.Store)
 	var stdout, stderr bytes.Buffer
