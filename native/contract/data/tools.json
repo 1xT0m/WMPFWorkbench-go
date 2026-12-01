@@ -1,7 +1,7 @@
 [
   {
     "name": "search_mini_programs",
-    "description": "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\nsource 可选三种来源（不存在自动回退）：\n  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话；默认来源。\n  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n  wechat  — 微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致。\n            仅当本机存在 wx-search.exe 且账号数据可用时才能调用；\n            缺失时直接返回 source=wechat、grade=unavailable 并说明原因，不会改用其他来源。\n\n【频率风险 · 必读】wechat 与 yyb 都是拿当前登录的真实账号去请求服务端，不是匿名接口。\n不要连续调用、不要批量遍历关键词、不要在循环里逐个搜索试名称；\n高频或大量请求可能触发服务端风控，导致账号被临时限制甚至影响正常使用。\n请按需单次搜索，两次联网搜索之间保持数秒间隔；能用 offline 解决的不要联网。\n相同关键词的结果会缓存到本地 SQLite（默认 10 分钟）。缓存条数不少于本次 limit 时直接复用\n（返回 cached=true 与缓存年龄），不会请求服务端；请求更多条数时会重新获取并覆盖缓存。\n\nlimit 是本次返回的裁剪数量，不是服务端分页大小（微信接口固定最多 50 条）。\n注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；在线搜索命中的 appid 不保证能直接独立启动。",
+    "description": "搜索微信小程序/小游戏，返回 appid 供详情或启动使用。\nsource: wechat(微信同源，默认，需 wx-search.exe) / yyb(应用宝) / offline(本机索引)。\n结果缓存 10 分钟；limit 1–100（微信上限 50）。\n⚠ 联网来源使用真实账号，勿连续或批量调用，可能触发风控限制账号。\n细节见 resource wmpf://reference/search。",
     "inputSchema": {
       "properties": {
         "keyword": {
@@ -565,7 +565,7 @@
   },
   {
     "name": "network",
-    "description": "结构化网络请求记录查询，持久化在本地 SQLite（data/desktop/network.db，WAL，保留 7 天）。每条记录对应一个 requestId 生命周期，请求包与响应包对称存储；按 appid + session_id 分类。\nlist：分页列表（total/offset/limit/next_offset/items），支持 appid/session_id、url_regex/url_contains、method/status_min/type/only_failed、since_ms/until_ms 时间范围、header_contains、intercepted；sort_by=time|size|status|duration|url、order=asc|desc；\nget：单条详情，含 headers、request_body/response_body 元数据（kind/size/truncated/external）、redirect_index；include_body 返回预览（文本给片段，二进制给头尾 hex）；\nbody：不传参数给二进制头尾 hex（128+128）并识别 png/jpeg/gif/webp/gzip/zip/pdf/mp4；offset+length 按字节读任意中间段；lines=[起,止]+pretty 按行读文本；\ndiff：两条请求对比，JSON body 给出 added/removed/changed 字段路径；ws：按 request_id 或 url 查 WebSocket 帧（direction/opcode/size，include_payload 取内容，binary 给 hex）；\nsearch：scope=url|request|response|all，pattern 支持 &&（与）、||（或）、!（非），regex=true 时按正则；非正则在 SQLite 内完成；\ndelete/clear：删单条或按 appid 批量删；config：调整后台 body 缓存（开关/大小/类型）。\n存储：body ≤2MB 入库，>2MB 存 data/desktop/bodies/ 文件，>8MB 截断。请求体优先 postDataEntries(base64) 还原二进制。\n\n【存储与清理】抓包数据默认保留 7 天，且最多保留最近 50000 条，每小时自动检查一次并删除超限/超期数据（含外置 body 文件）。需要主动瘦身时：network {action:\"delete\", request_id:\"...\"} 删单条；network {action:\"clear\", appid:\"wx...\"} 清某个小程序；network {action:\"clear\", all:true} 清空全部抓包。搜索关键词缓存独立存放（24 小时清理），不会被 clear 影响。",
+    "description": "CDP 网络抓包。action: list/get/body/search/ws/diff/clear/delete。\n默认保留 7 天、最多 5 万条，每小时自动清理；clear 传 all=true 清空全部（搜索缓存不受影响）。\n触发 NetLog 细节见 resource wmpf://reference/netlog。",
     "inputSchema": {
       "type": "object",
       "title": "参数",

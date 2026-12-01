@@ -47,37 +47,13 @@ func shapeSearchTool(tool contract.Tool, wechatReady bool) contract.Tool {
 	if wechatReady {
 		source["enum"] = []any{"wechat", "yyb", "offline", "online", "local"}
 		source["default"] = "wechat"
-		source["description"] = "wechat=微信同源接口（默认，需 wx-search.exe）；yyb/online=应用宝；offline/local=本机索引"
-		tool.Description = "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\n" +
-			"source 可选三种来源（不存在自动回退）：\n" +
-			"  wechat  — 微信客户端同源接口（pcmsgchannel），结果与微信「搜索小程序」一致；默认来源。\n" +
-			"  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话。\n" +
-			"  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n\n" +
-			"【频率风险 · 必读】wechat 与 yyb 都是拿当前登录的真实账号去请求服务端，不是匿名接口。\n" +
-			"不要连续调用、不要批量遍历关键词、不要在循环里逐个搜索试名称；\n" +
-			"高频或大量请求可能触发服务端风控，导致账号被临时限制甚至影响正常使用。\n" +
-			"请按需单次搜索，两次联网搜索之间保持数秒间隔；能用 offline 解决的不要联网。\n" +
-			"相同关键词的结果会缓存到本地 SQLite（默认 10 分钟）。缓存条数不少于本次 limit 时直接复用\n" +
-			"（返回 cached=true 与缓存年龄），不会请求服务端；请求更多条数时会重新获取并覆盖缓存。\n\n" +
-			"limit 是本次返回的裁剪数量，不是服务端分页大小（微信接口固定最多 50 条）。\n" +
-			"注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；" +
-			"在线搜索命中的 appid 不保证能直接独立启动。"
+		source["description"] = "wechat=微信同源（默认，需 wx-search.exe）；yyb/online=应用宝；offline/local=本机索引"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供详情或启动使用。\nsource: wechat(微信同源，默认，需 wx-search.exe) / yyb(应用宝) / offline(本机索引)。\n结果缓存 10 分钟；limit 1–100（微信上限 50）。\n⚠ 联网来源使用真实账号，勿连续或批量调用，可能触发风控限制账号。\n细节见 resource wmpf://reference/search。"
 	} else {
 		source["enum"] = []any{"yyb", "offline", "online", "local"}
 		source["default"] = "yyb"
 		source["description"] = "yyb/online=应用宝；offline/local=本机索引"
-		tool.Description = "搜索微信小程序/小游戏，返回 appid 供查询详情或独立启动。\n\n" +
-			"source 可选两种来源：\n" +
-			"  yyb     — 应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话；默认来源。\n" +
-			"  offline — 只查本机已下载的包索引（兼容旧值 local），不联网。\n\n" +
-			"【频率风险 · 必读】yyb 用当前登录的真实账号请求服务端，不是匿名接口。\n" +
-			"不要连续调用或批量遍历关键词；高频请求可能触发风控，影响账号正常使用。\n" +
-			"请按需单次搜索并保持间隔；本机索引能满足时优先用 offline。\n" +
-			"相同关键词的结果会缓存到本地 SQLite（默认 10 分钟）。缓存条数不少于本次 limit 时直接复用\n" +
-			"（返回 cached=true 与缓存年龄），不会请求服务端；请求更多条数时会重新获取并覆盖缓存。\n\n" +
-			"limit 是本次返回的裁剪数量，不是服务端分页大小。\n" +
-			"注意：launch 要求该 appid 本地已有包，或用 path 指定已存在的包文件；" +
-			"在线搜索命中的 appid 不保证能直接独立启动。"
+		tool.Description = "搜索微信小程序/小游戏，返回 appid 供详情或启动使用。\nsource: yyb(应用宝，默认) / offline(本机索引)。\n结果缓存 10 分钟；limit 1–100。\n⚠ 联网来源使用真实账号，勿连续或批量调用，可能触发风控限制账号。\n细节见 resource wmpf://reference/search。"
 	}
 	if encoded, err := json.Marshal(raw); err == nil {
 		tool.InputSchema = encoded

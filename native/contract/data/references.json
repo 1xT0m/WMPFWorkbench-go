@@ -104,5 +104,41 @@
       "flue\\browser\\remote_debug\\xweb_target_handler.cc",
       "flue\\browser\\remote_debug\\xweb_websocket_adapter.cc"
     ]
+  },
+  "wmpf://reference/search": {
+    "purpose": "search_mini_programs 的来源、风控、缓存与字段说明。仅在需要细节时读取。",
+    "sources": {
+      "wechat": "微信客户端同源接口 pcmsgchannel，结果与微信「搜索小程序」一致。需本机 data/bin/wx-search.exe 且账号数据可用；缺失时该来源不存在。",
+      "yyb": "应用宝在线搜索（兼容旧值 online），使用当前登录的应用宝会话。",
+      "offline": "只查本机已下载的包索引（兼容旧值 local），不联网。"
+    },
+    "no_fallback": "来源不会被自动替换。指定 wechat 但不可用时直接返回 grade=unavailable。",
+    "risk": [
+      "wechat 与 yyb 都是拿当前登录的真实账号请求服务端，不是匿名接口。",
+      "不要连续调用、不要批量遍历关键词、不要在循环里逐个搜名称。",
+      "高频或大量请求可能触发风控，导致账号被临时限制。",
+      "两次联网搜索之间保持数秒间隔；offline 能解决的不要联网。"
+    ],
+    "cache": {
+      "ttl": "10 分钟",
+      "key": "source|keyword（不含 limit）",
+      "reuse": "缓存条数 >= 本次 limit 时直接返回，带 cached=true 与 cached_age_seconds",
+      "refresh": "缓存条数 < limit 时重新请求并覆盖缓存",
+      "storage": "network.db 的 search_cache 表，24 小时清理；network clear 不影响它"
+    },
+    "limit": {
+      "range": "1–100",
+      "wechat_cap": "微信服务端固定最多 50 条，传更大按 50 返回",
+      "semantics": "是本次返回的裁剪数量，不是服务端分页大小"
+    },
+    "item_fields": {
+      "appid": "小程序 appid",
+      "name": "小程序名称",
+      "username": "原始 gh_xxx@app",
+      "desc": "简介",
+      "icon": "图标 URL",
+      "refer": "如「1万+人最近使用」"
+    },
+    "launch_note": "launch 要求该 appid 本地已有包，或用 path 指定包文件；在线搜索命中的 appid 不保证能直接独立启动。"
   }
 }

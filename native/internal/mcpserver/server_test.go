@@ -79,7 +79,8 @@ func TestFrozenCatalogAndLivePolicy(t *testing.T) {
 		}
 	}
 	resources, err := cs.ListResources(ctx, nil)
-	if err != nil || len(resources.Resources) != 4 {
+	_, catalogResources, _ := contract.Catalog()
+	if err != nil || len(resources.Resources) != len(catalogResources) {
 		t.Fatalf("resources: %+v %v", resources, err)
 	}
 	result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "index", Arguments: map[string]any{"action": "stats"}})

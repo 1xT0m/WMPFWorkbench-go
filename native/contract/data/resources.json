@@ -26,5 +26,12 @@
     "uri": "wmpf://status",
     "description": "",
     "mimeType": "text/plain"
+  },
+  {
+    "name": "wmpf-search-reference",
+    "title": "小程序搜索来源与限制",
+    "uri": "wmpf://reference/search",
+    "description": "",
+    "mimeType": "text/plain"
   }
 ]
